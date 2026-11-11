@@ -461,6 +461,8 @@ device_extensions_for_arch(uint32_t arch)
 {
    struct vk_device_extension_table ext = mali_device_extensions;
    if (arch == 7) {
+         ext.EXT_shader_demote_to_helper_invocation = true;
+         ext.KHR_vulkan_memory_model = true;
          /* Vulkan 1.3 batch 1 (milestone 8, VULKAN13.md). */
          ext.KHR_synchronization2 = true;
          ext.EXT_private_data = true;
@@ -488,6 +490,8 @@ device_extensions_for_arch(uint32_t arch)
        * (Mesa's render passes lower to it), as on the other arches. */
       ext.KHR_dynamic_rendering = true;
       ext.KHR_depth_stencil_resolve = true;
+      ext.EXT_shader_demote_to_helper_invocation = true;
+      ext.KHR_vulkan_memory_model = true;
       /* Vulkan 1.3 batch 1 (milestone 8, VULKAN13.md). */
       ext.KHR_synchronization2 = true;
       ext.EXT_private_data = true;
@@ -579,6 +583,11 @@ get_features(struct vk_features *f, uint32_t arch)
          .subgroupSizeControl = true,
          .computeFullSubgroups = true,
          .shaderIntegerDotProduct = true,
+         /* Vulkan 1.3 batch 2: demote (v5_lower_demote, mali_shader.c) and
+          * the memory model (scoped barriers). */
+         .shaderDemoteToHelperInvocation = true,
+         .vulkanMemoryModel = true,
+         .vulkanMemoryModelDeviceScope = true,
       };
       return;
    }
@@ -711,6 +720,10 @@ get_features(struct vk_features *f, uint32_t arch)
       f->subgroupSizeControl = true;
       f->computeFullSubgroups = true;
       f->shaderIntegerDotProduct = true;
+      /* Vulkan 1.3 batch 2: kraid takes demote; scoped barriers. */
+      f->shaderDemoteToHelperInvocation = true;
+      f->vulkanMemoryModel = true;
+      f->vulkanMemoryModelDeviceScope = true;
    }
 }
 

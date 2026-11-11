@@ -818,6 +818,102 @@ ubo_addr_format(void)
 #if PAN_ARCH == 5
 static bool v5_lower_fine_derivs(nir_builder *b, nir_intrinsic_instr *intr, void *data);
 
+/* Demote on Midgard, which has only terminate (see v5_lower_demote). */
+static bool
+v5_demote_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   nir_variable *demoted = data;
+   b->cursor = nir_before_instr(&intr->instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_demote:
+      nir_store_var(b, demoted, nir_imm_true(b), 1);
+      nir_instr_remove(&intr->instr);
+      return true;
+   case nir_intrinsic_demote_if:
+      nir_store_var(b, demoted, nir_ior(b, nir_load_var(b, demoted), intr->src[0].ssa), 1);
+      nir_instr_remove(&intr->instr);
+      return true;
+   case nir_intrinsic_is_helper_invocation: {
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *r = nir_ior(b, &intr->def, nir_load_var(b, demoted));
+      nir_def_rewrite_uses_after(&intr->def, r);
+      return true;
+   }
+   case nir_intrinsic_store_deref:
+   case nir_intrinsic_copy_deref:
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap: {
+      const bool image = intr->intrinsic == nir_intrinsic_image_deref_store ||
+                         intr->intrinsic == nir_intrinsic_image_deref_atomic ||
+                         intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
+      nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+      if (!image && nir_deref_mode_is(d, nir_var_shader_out)) {
+         /* Outputs: the demoted pixel is discarded here. */
+         nir_terminate_if(b, nir_load_var(b, demoted));
+         return true;
+      }
+      if (!image && !nir_deref_mode_is_one_of(d, nir_var_mem_ssbo | nir_var_mem_global))
+         return false;
+      /* A helper invocation's writes have no effect. */
+      nir_push_if(b, nir_inot(b, nir_load_var(b, demoted)));
+      nir_instr_remove(&intr->instr);
+      nir_builder_instr_insert(b, &intr->instr);
+      nir_pop_if(b, NULL);
+      if (nir_intrinsic_infos[intr->intrinsic].has_dest) {
+         nir_def *undef = nir_undef(b, intr->def.num_components, intr->def.bit_size);
+         nir_def *phi = nir_if_phi(b, &intr->def, undef);
+         nir_def_rewrite_uses_after(&intr->def, phi);
+      }
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+/* The intrinsics are collected first: the memory writes move into new
+ * blocks. Only in fragment shaders that demote. */
+static bool
+v5_lower_demote(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+   bool any = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_demote ||
+                 nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_demote_if))
+               any = true;
+         }
+      }
+   }
+   if (!any)
+      return false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_variable *demoted = nir_local_variable_create(impl, glsl_bool_type(), "demoted");
+      nir_builder b = nir_builder_at(nir_before_impl(impl));
+      nir_store_var(&b, demoted, nir_imm_false(&b), 1);
+      struct util_dynarray list;
+      util_dynarray_init(&list, NULL);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic)
+               util_dynarray_append_typed(&list, nir_intrinsic_instr *, nir_instr_as_intrinsic(instr));
+         }
+      }
+      util_dynarray_foreach(&list, nir_intrinsic_instr *, i)
+         v5_demote_instr(&b, *i, demoted);
+      util_dynarray_fini(&list);
+      nir_progress(true, impl, nir_metadata_none);
+   }
+   return true;
+}
+
 /* Vulkan 1.1 on Midgard: subgroups of one invocation with basic operations
  * (mali_physical_device.c). Midgard's compiler has no subgroup
  * instructions, and at size one none are needed: the invocation is its own
@@ -1472,6 +1568,11 @@ lower_nir(nir_shader *nir, const struct mali_shader_compile_info *info,
 
 #if PAN_ARCH == 5
    /* Midgard has no indexed temporaries. */
+#if PAN_ARCH == 5
+   /* Demote, with variables and derefs still there (its flag is a local
+    * variable, lowered to SSA next). */
+   NIR_PASS(_, nir, v5_lower_demote);
+#endif
    NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp, UINT32_MAX);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 #endif

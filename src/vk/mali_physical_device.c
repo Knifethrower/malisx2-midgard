@@ -460,6 +460,17 @@ static struct vk_device_extension_table
 device_extensions_for_arch(uint32_t arch)
 {
    struct vk_device_extension_table ext = mali_device_extensions;
+   if (arch == 7) {
+         /* Vulkan 1.3 batch 1 (milestone 8, VULKAN13.md). */
+         ext.KHR_synchronization2 = true;
+         ext.EXT_private_data = true;
+         ext.KHR_maintenance4 = true;
+         ext.KHR_shader_terminate_invocation = true;
+         ext.KHR_zero_initialize_workgroup_memory = true;
+         ext.EXT_subgroup_size_control = true;
+         ext.KHR_shader_integer_dot_product = true;
+         ext.KHR_format_feature_flags2 = true;
+   }
    /* Midgard offers an extension once its milestone has proven it. */
    if (arch == 5) {
       memset(&ext, 0, sizeof(ext));
@@ -477,6 +488,16 @@ device_extensions_for_arch(uint32_t arch)
        * (Mesa's render passes lower to it), as on the other arches. */
       ext.KHR_dynamic_rendering = true;
       ext.KHR_depth_stencil_resolve = true;
+      /* Vulkan 1.3 batch 1 (milestone 8, VULKAN13.md). */
+      ext.KHR_synchronization2 = true;
+      ext.EXT_private_data = true;
+      ext.KHR_maintenance4 = true;
+      ext.KHR_shader_terminate_invocation = true;
+      ext.KHR_zero_initialize_workgroup_memory = true;
+      ext.EXT_subgroup_size_control = true;
+      ext.KHR_shader_integer_dot_product = true;
+      ext.KHR_format_feature_flags2 = true;
+
    }
    return ext;
 }
@@ -549,6 +570,15 @@ get_features(struct vk_features *f, uint32_t arch)
          .uniformBufferStandardLayout = true,
          .shaderSubgroupExtendedTypes = true,
          .subgroupBroadcastDynamicId = true,
+         /* Vulkan 1.3 batch 1 (milestone 8, VULKAN13.md). */
+         .synchronization2 = true,
+         .privateData = true,
+         .maintenance4 = true,
+         .shaderTerminateInvocation = true,
+         .shaderZeroInitializeWorkgroupMemory = true,
+         .subgroupSizeControl = true,
+         .computeFullSubgroups = true,
+         .shaderIntegerDotProduct = true,
       };
       return;
    }
@@ -671,6 +701,17 @@ get_features(struct vk_features *f, uint32_t arch)
       .shaderSubgroupExtendedTypes = true,
       .subgroupBroadcastDynamicId = true,
    };
+   if (arch == 7) {
+      /* Vulkan 1.3 batch 1 (milestone 8, VULKAN13.md). */
+      f->synchronization2 = true;
+      f->privateData = true;
+      f->maintenance4 = true;
+      f->shaderTerminateInvocation = true;
+      f->shaderZeroInitializeWorkgroupMemory = true;
+      f->subgroupSizeControl = true;
+      f->computeFullSubgroups = true;
+      f->shaderIntegerDotProduct = true;
+   }
 }
 
 /*
@@ -1020,6 +1061,17 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       /* The warp width: 8 lanes from 7.2 (G52, G76), 4 before it (G31 and
        * G51 at 7.0), as the compiler lowers subgroups for this GPU. */
       props->subgroupSize = bifrost_subgroup_size(7, pdev->model);
+   }
+
+   if (p->arch_major == 5 || p->arch_major == 7) {
+      /* VK_EXT_subgroup_size_control: the one size there is. */
+      props->minSubgroupSize = props->subgroupSize;
+      props->maxSubgroupSize = props->subgroupSize;
+      props->maxComputeWorkgroupSubgroups =
+         props->maxComputeWorkGroupInvocations / props->subgroupSize;
+      props->requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT;
+      /* VK_KHR_maintenance4 */
+      props->maxBufferSize = props->maxMemoryAllocationSize;
    }
 
    snprintf(props->deviceName, sizeof(props->deviceName), "%s", name);

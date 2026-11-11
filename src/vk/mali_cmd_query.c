@@ -244,3 +244,33 @@ MALI_PER_ARCH(CmdEndQuery)(VkCommandBuffer commandBuffer, VkQueryPool _pool, uin
    }
    emit_oq_signals(cmd, &avail, 1);
 }
+
+/* vkCmdWriteTimestamp2: the 1.0 form. The stages past bit 31 are copies,
+ * resolves, blits, clears (transfer), the vertex input stages and
+ * pre-rasterization (vertex shader); anything else becomes all commands. */
+VKAPI_ATTR void VKAPI_CALL
+MALI_PER_ARCH(CmdWriteTimestamp2)(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage,
+                                  VkQueryPool queryPool, uint32_t query)
+{
+   VkPipelineStageFlags s = (VkPipelineStageFlags)(stage & 0xffffffffull);
+   if (stage >> 32) {
+      const VkPipelineStageFlags2 xfer = VK_PIPELINE_STAGE_2_COPY_BIT |
+                                         VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+                                         VK_PIPELINE_STAGE_2_BLIT_BIT |
+                                         VK_PIPELINE_STAGE_2_CLEAR_BIT;
+      const VkPipelineStageFlags2 vtx = VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+                                        VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+                                        VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+      const VkPipelineStageFlags2 hi = stage & ~0xffffffffull;
+      if (!(hi & ~xfer))
+         s |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+      else if (!(hi & ~vtx))
+         s |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+      else
+         s = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+   }
+   /* One stage: the latest named, as the 1.0 command takes a single bit. */
+   if (s & (s - 1))
+      s = 1u << (31 - __builtin_clz(s));
+   MALI_PER_ARCH(CmdWriteTimestamp)(commandBuffer, (VkPipelineStageFlagBits)s, queryPool, query);
+}

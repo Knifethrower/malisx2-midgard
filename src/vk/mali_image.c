@@ -569,3 +569,32 @@ mali_DestroyImageView(VkDevice _device, VkImageView _view,
    mali_bo_pool_free(&dev->desc_pool, &view->plane_descs);
    vk_image_view_destroy(&dev->vk, pAllocator, &view->vk);
 }
+
+/* VK_KHR_maintenance4: the requirements of an image made and freed for the
+ * query (its layout is computed at creation, no memory is allocated). */
+VKAPI_ATTR void VKAPI_CALL
+mali_GetDeviceImageMemoryRequirements(VkDevice _device, const VkDeviceImageMemoryRequirements *pInfo,
+                                      VkMemoryRequirements2 *pMemoryRequirements)
+{
+   VkImage image;
+   if (mali_CreateImage(_device, pInfo->pCreateInfo, NULL, &image) != VK_SUCCESS) {
+      pMemoryRequirements->memoryRequirements = (VkMemoryRequirements){0};
+      return;
+   }
+   const VkImageMemoryRequirementsInfo2 info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+      .image = image,
+   };
+   mali_GetImageMemoryRequirements2(_device, &info, pMemoryRequirements);
+   mali_DestroyImage(_device, image, NULL);
+}
+
+/* No sparse images. */
+VKAPI_ATTR void VKAPI_CALL
+mali_GetDeviceImageSparseMemoryRequirements(VkDevice _device,
+                                            const VkDeviceImageMemoryRequirements *pInfo,
+                                            uint32_t *pSparseMemoryRequirementCount,
+                                            VkSparseImageMemoryRequirements2 *pSparseMemoryRequirements)
+{
+   *pSparseMemoryRequirementCount = 0;
+}

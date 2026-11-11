@@ -97,6 +97,33 @@ mali_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice, VkForma
     * second form only differs in the width of the feature flags. */
    vk_foreach_struct(stype, ext, pFormatProperties->pNext) {
       switch (stype) {
+      case VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3: {
+         /* VK_KHR_format_feature_flags2: the 32-bit features, and shadow
+          * comparison for sampled depth (samplers compare on every arch). */
+         VkFormatProperties3 *p3 = ext;
+         const VkFormatProperties *p = &pFormatProperties->formatProperties;
+         const bool depth = vk_format_has_depth(format);
+         p3->linearTilingFeatures = p->linearTilingFeatures;
+         p3->optimalTilingFeatures = p->optimalTilingFeatures;
+         p3->bufferFeatures = p->bufferFeatures;
+         if (depth && (p->linearTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+            p3->linearTilingFeatures |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
+         if (depth && (p->optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+            p3->optimalTilingFeatures |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
+         /* Storage access without a format, where the device offers it. */
+         VkFormatFeatureFlags2 nofmt = 0;
+         if (pdev->vk.supported_features.shaderStorageImageReadWithoutFormat)
+            nofmt |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT;
+         if (pdev->vk.supported_features.shaderStorageImageWriteWithoutFormat)
+            nofmt |= VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
+         if (p->linearTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
+            p3->linearTilingFeatures |= nofmt;
+         if (p->optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
+            p3->optimalTilingFeatures |= nofmt;
+         if (p->bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT)
+            p3->bufferFeatures |= nofmt;
+         break;
+      }
       case VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT: {
          VkDrmFormatModifierPropertiesListEXT *list = ext;
          VK_OUTARRAY_MAKE_TYPED(VkDrmFormatModifierPropertiesEXT, out,

@@ -117,3 +117,12 @@ mali_BindBufferMemory2(VkDevice _device, uint32_t bindInfoCount,
    }
    return VK_SUCCESS;
 }
+
+/* VK_KHR_maintenance4: a buffer's requirements depend on its size only. */
+VKAPI_ATTR void VKAPI_CALL
+mali_GetDeviceBufferMemoryRequirements(VkDevice _device,
+                                       const VkDeviceBufferMemoryRequirements *pInfo,
+                                       VkMemoryRequirements2 *pMemoryRequirements)
+{
+   buffer_requirements(pInfo->pCreateInfo->size, pMemoryRequirements);
+}

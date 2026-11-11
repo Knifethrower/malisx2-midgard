@@ -463,6 +463,7 @@ device_extensions_for_arch(uint32_t arch)
    if (arch == 7) {
          ext.EXT_shader_demote_to_helper_invocation = true;
          ext.KHR_vulkan_memory_model = true;
+         ext.KHR_buffer_device_address = true;
          /* Vulkan 1.3 batch 1 (milestone 8, VULKAN13.md). */
          ext.KHR_synchronization2 = true;
          ext.EXT_private_data = true;
@@ -588,6 +589,8 @@ get_features(struct vk_features *f, uint32_t arch)
          .shaderDemoteToHelperInvocation = true,
          .vulkanMemoryModel = true,
          .vulkanMemoryModelDeviceScope = true,
+         /* Vulkan 1.3 batch 3: buffer device address is not offered yet: a
+          * pointer converted to a uvec2 and back loses the device. */
       };
       return;
    }
@@ -724,6 +727,8 @@ get_features(struct vk_features *f, uint32_t arch)
       f->shaderDemoteToHelperInvocation = true;
       f->vulkanMemoryModel = true;
       f->vulkanMemoryModelDeviceScope = true;
+      /* Vulkan 1.3 batch 3: buffer device address (64-bit global access). */
+      f->bufferDeviceAddress = true;
    }
 }
 

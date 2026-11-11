@@ -817,6 +817,57 @@ ubo_addr_format(void)
 
 #if PAN_ARCH == 5
 static bool v5_lower_fine_derivs(nir_builder *b, nir_intrinsic_instr *intr, void *data);
+
+/* Vulkan 1.1 on Midgard: subgroups of one invocation with basic operations
+ * (mali_physical_device.c). Midgard's compiler has no subgroup
+ * instructions, and at size one none are needed: the invocation is its own
+ * subgroup, so it is always elected, and a barrier whose execution and
+ * memory scopes stay within the subgroup orders nothing that program order
+ * does not. */
+static bool
+v5_lower_subgroups(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *val;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_subgroup_size:
+      val = nir_imm_int(b, 1);
+      break;
+   case nir_intrinsic_load_subgroup_invocation:
+      val = nir_imm_int(b, 0);
+      break;
+   case nir_intrinsic_load_subgroup_id:
+      val = nir_load_local_invocation_index(b);
+      break;
+   case nir_intrinsic_load_num_subgroups: {
+      nir_def *size = nir_load_workgroup_size(b);
+      val = nir_imul(b, nir_imul(b, nir_channel(b, size, 0), nir_channel(b, size, 1)),
+                     nir_channel(b, size, 2));
+      break;
+   }
+   case nir_intrinsic_elect:
+      val = nir_imm_true(b);
+      break;
+   case nir_intrinsic_barrier:
+      if (nir_intrinsic_execution_scope(intr) > SCOPE_SUBGROUP)
+         return false;
+      if (nir_intrinsic_memory_scope(intr) > SCOPE_SUBGROUP) {
+         /* Keep the memory barrier, drop the subgroup execution barrier. */
+         if (nir_intrinsic_execution_scope(intr) == SCOPE_NONE)
+            return false;
+         nir_intrinsic_set_execution_scope(intr, SCOPE_NONE);
+         return true;
+      }
+      nir_instr_remove(&intr->instr);
+      return true;
+   default:
+      return false;
+   }
+
+   nir_def_replace(&intr->def, val);
+   return true;
+}
 #endif
 
 static nir_address_format
@@ -897,6 +948,13 @@ MALI_PER_ARCH(shader_preprocess)(struct mali_device *dev, nir_shader *nir)
    }
 #endif
    NIR_PASS(_, nir, nir_lower_system_values);
+#if PAN_ARCH == 5
+   /* After vtn's system value variables become intrinsics, before the
+    * compute ones are lowered: it makes local invocation indices and
+    * workgroup sizes, which that pass lowers. */
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, v5_lower_subgroups, nir_metadata_control_flow,
+            NULL);
+#endif
 
    nir_lower_compute_system_values_options cs_opts = {
       .has_base_workgroup_id = true,
@@ -1105,6 +1163,92 @@ v5_lower_txf_buf(nir_builder *b, nir_instr *instr, UNUSED void *data)
 #endif
 
 #if PAN_ARCH == 5
+/* One fetch per element of the binding array, taken by the index: Midgard's
+ * texel fetch reads its texture handle only as an immediate. */
+static nir_tex_instr *
+v5_txf_ladder_fetch(nir_builder *b, nir_tex_instr *tex, unsigned k)
+{
+   /* Inserted before its offset goes: a clone's sources join their use
+    * lists on insertion. */
+   nir_tex_instr *c = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+   nir_builder_instr_insert(b, &c->instr);
+   nir_tex_instr_remove_src(c, nir_tex_instr_src_index(c, nir_tex_src_texture_offset));
+   c->texture_index = tex->texture_index + k;
+   c->backend_flags = 0;
+   return c;
+}
+
+static nir_def *
+v5_txf_ladder_from(nir_builder *b, nir_tex_instr *tex, nir_def *idx, unsigned k, unsigned n)
+{
+   if (k + 1 == n)
+      return &v5_txf_ladder_fetch(b, tex, k)->def;
+   nir_push_if(b, nir_ieq_imm(b, idx, k));
+   nir_tex_instr *c = v5_txf_ladder_fetch(b, tex, k);
+   nir_push_else(b, NULL);
+   nir_def *rest = v5_txf_ladder_from(b, tex, idx, k + 1, n);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, &c->def, rest);
+}
+
+/* The marked fetches are collected first: the ladder adds blocks. */
+static bool
+v5_txf_ladder(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      struct util_dynarray fetches;
+      util_dynarray_init(&fetches, NULL);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex &&
+                (nir_instr_as_tex(instr)->backend_flags & MALI_V5_TXF_LADDER_MARK))
+               util_dynarray_append_typed(&fetches, nir_tex_instr *, nir_instr_as_tex(instr));
+         }
+      }
+      nir_builder b = nir_builder_create(impl);
+      util_dynarray_foreach(&fetches, nir_tex_instr *, f) {
+         nir_tex_instr *tex = *f;
+         const unsigned n = tex->backend_flags & ~MALI_V5_TXF_LADDER_MARK;
+         nir_def *idx = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_texture_offset)].src.ssa;
+         b.cursor = nir_before_instr(&tex->instr);
+         nir_def *res = v5_txf_ladder_from(&b, tex, idx, 0, n);
+         nir_def_replace(&tex->def, res);
+      }
+      const bool p = util_dynarray_num_elements(&fetches, nir_tex_instr *) != 0;
+      progress |= p;
+      nir_progress(p, impl, nir_metadata_none);
+      util_dynarray_fini(&fetches);
+   }
+   return progress;
+}
+
+/* Vulkan clamps a float written to a UNORM or SNORM storage image; Midgard's
+ * store converts without clamping, and a value out of range wraps or reads
+ * back 0 (vkQuake's overbright lightmaps, RGBA8, came out black). */
+static bool
+v5_clamp_image_store(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_image_store)
+      return false;
+   const enum pipe_format fmt = nir_intrinsic_format(intr);
+   if (fmt == PIPE_FORMAT_NONE)
+      return false;
+   const bool unorm = util_format_is_unorm(fmt);
+   const bool snorm = util_format_is_snorm(fmt);
+   if (!unorm && !snorm)
+      return false;
+   nir_def *v = intr->src[3].ssa;
+   if (v->bit_size != 32 && v->bit_size != 16)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *c = unorm ? nir_fsat(b, v)
+                      : nir_fmin(b, nir_fmax(b, v, nir_imm_floatN_t(b, -1.0, v->bit_size)),
+                                 nir_imm_floatN_t(b, 1.0, v->bit_size));
+   nir_src_rewrite(&intr->src[3], c);
+   return true;
+}
+
 /* Midgard's image unit addresses a 1D array as a 3D buffer with T = 1 and
  * the layers in R (mali_image_view.c), so the layer moves from y to z
  * (CTS image.store.with_format.1d_array, image.qualifiers.*.1d_array). */
@@ -1225,6 +1369,13 @@ v5_has_workgroup_barrier(nir_shader *nir)
             nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
             if (intr->intrinsic == nir_intrinsic_barrier &&
                 nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP)
+               return true;
+            /* The same holds for the thread itself: a load after its own
+             * store read the old texel (CTS
+             * subgroups.basic.compute.subgroupmemorybarrierimage). */
+            if (intr->intrinsic == nir_intrinsic_image_load ||
+                intr->intrinsic == nir_intrinsic_image_atomic ||
+                intr->intrinsic == nir_intrinsic_image_atomic_swap)
                return true;
          }
       }
@@ -1359,8 +1510,10 @@ lower_nir(nir_shader *nir, const struct mali_shader_compile_info *info,
       return;
    }
 #if PAN_ARCH == 5
+   NIR_PASS(_, nir, v5_txf_ladder);
    NIR_PASS(_, nir, nir_shader_instructions_pass, v5_lower_txf_buf, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, v5_lower_1d_array_image, nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, v5_clamp_image_store, nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, v5_fence_image_stores);
 #endif
 #else
@@ -1795,8 +1948,10 @@ v5_lower_fine_coarse_derivs(nir_builder *b, nir_intrinsic_instr *intr, UNUSED vo
 #endif
 
 #if PAN_ARCH == 5
-/* Midgard takes only constant texture and sampler indices in the instruction:
- * fold the offsets descriptor lowering left that turned out constant. */
+/* Midgard: an offset descriptor lowering left that turned out constant goes
+ * into the instruction's immediate index. A computed one is taken from a
+ * register as the whole table index (Mesa's emit_texop_native), so an
+ * immediate base beside it is folded into it. */
 static bool
 v5_fold_tex_offsets(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
 {
@@ -1806,11 +1961,23 @@ v5_fold_tex_offsets(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
       tex->texture_index += nir_src_as_uint(tex->src[i].src);
       nir_tex_instr_remove_src(tex, i);
       progress = true;
+   } else if (i >= 0 && tex->texture_index) {
+      b->cursor = nir_before_instr(&tex->instr);
+      nir_src_rewrite(&tex->src[i].src,
+                      nir_iadd_imm(b, tex->src[i].src.ssa, tex->texture_index));
+      tex->texture_index = 0;
+      progress = true;
    }
    i = nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset);
    if (i >= 0 && nir_src_is_const(tex->src[i].src)) {
       tex->sampler_index += nir_src_as_uint(tex->src[i].src);
       nir_tex_instr_remove_src(tex, i);
+      progress = true;
+   } else if (i >= 0 && tex->sampler_index) {
+      b->cursor = nir_before_instr(&tex->instr);
+      nir_src_rewrite(&tex->src[i].src,
+                      nir_iadd_imm(b, tex->src[i].src.ssa, tex->sampler_index));
+      tex->sampler_index = 0;
       progress = true;
    }
    return progress;
@@ -2064,19 +2231,6 @@ compile_nir(struct mali_device *dev, nir_shader *nir,
 #if PAN_ARCH == 5
    NIR_PASS(_, nir, nir_opt_constant_folding);
    NIR_PASS(_, nir, nir_shader_tex_pass, v5_fold_tex_offsets, nir_metadata_control_flow, NULL);
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_tex &&
-                (nir_tex_instr_src_index(nir_instr_as_tex(instr), nir_tex_src_texture_offset) >= 0 ||
-                 nir_tex_instr_src_index(nir_instr_as_tex(instr), nir_tex_src_sampler_offset) >= 0)) {
-               if (getenv("MALISX2_V5_TRACE"))
-                  nir_print_shader(nir, stderr);
-               mesa_loge("malisx2: a computed texture index on Midgard (shader stage %d)", nir->info.stage);
-            }
-         }
-      }
-   }
 #endif
    pan_postprocess_nir(nir, &inputs, &s->info);
 

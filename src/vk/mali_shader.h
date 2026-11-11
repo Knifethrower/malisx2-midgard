@@ -151,6 +151,11 @@ static_assert(sizeof(((struct mali_graphics_sysvals *)NULL)->v7_desc) ==
 /* The push-constant base that marks system values until the FAU packing
  * gives everything its final offset (mali_shader.c); the v7 descriptor
  * lowering uses it too. */
+/* Midgard texel fetches with a computed index (mali_shader.c v5_txf_ladder):
+ * descriptor lowering marks them in backend_flags with the element count. */
+#define MALI_V5_TXF_LADDER_MARK 0x80000000u
+#define MALI_V5_TXF_LADDER_MAX  32
+
 #define MALI_SYSVALS_PUSH_CONST_BASE MALI_MAX_PUSH_CONSTANTS_SIZE
 
 /*

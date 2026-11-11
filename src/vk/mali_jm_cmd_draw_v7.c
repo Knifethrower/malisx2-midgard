@@ -1922,6 +1922,37 @@ MALI_PER_ARCH(CmdDrawIndexed)(VkCommandBuffer commandBuffer, uint32_t indexCount
                               uint32_t firstInstance)
 {
    VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
+   const struct mali_gfx_draw_state *d = &cmd->gfx.draw;
+   const uint32_t size = d->ib.index_size;
+   const uint64_t first = (uint64_t)firstIndex * size;
+   /* Indices that cannot be read now (index_range): a transfer earlier in
+    * this command buffer writes them, or the buffer has no CPU view. The
+    * GPU scans them when the draw runs instead, as for
+    * vkCmdDrawIndexedIndirect, from a command written here. Not with an
+    * index range hint, which needs no scan. */
+   if (indexCount && instanceCount && size && first < d->ib.size && !cmd->jm.idx_hint.set &&
+       (!cmd->jm.draw.ib_cpu ||
+        buffer_written(cmd, d->ib.addr + first,
+                       MIN2((uint64_t)indexCount * size, d->ib.size - first)))) {
+      struct mali_ptr c = mali_cmd_alloc(cmd, sizeof(VkDrawIndexedIndirectCommand), 4);
+      if (!c.cpu)
+         return;
+      *(VkDrawIndexedIndirectCommand *)c.cpu = (VkDrawIndexedIndirectCommand) {
+         .indexCount = indexCount,
+         .instanceCount = instanceCount,
+         .firstIndex = firstIndex,
+         .vertexOffset = vertexOffset,
+         .firstInstance = firstInstance,
+      };
+      const struct mali_draw_info ind = {
+         .count = 1,
+         .instance_count = 1,
+         .indexed = true,
+         .indirect = c.gpu,
+      };
+      draw(cmd, &ind);
+      return;
+   }
    const struct mali_draw_info di = {
       .count = indexCount,
       .instance_count = instanceCount,

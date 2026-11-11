@@ -405,15 +405,21 @@ mali_GetImageMemoryRequirements2(VkDevice _device, const VkImageMemoryRequiremen
 {
    VK_FROM_HANDLE(mali_image, image, pInfo->image);
 
-   /* Memory types as the blob: a transient attachment only in lazily
-    * allocated memory, everything else in the host-visible types. No
-    * disjoint planes, so VkImagePlaneMemoryRequirementsInfo does not
-    * apply. */
+   /* Memory types as the blob: a transient attachment in lazily allocated
+    * memory, everything else in the host-visible types. A linear transient
+    * attachment may use the host-visible types too: Vulkan requires a
+    * host-visible coherent type for every linear image. No disjoint planes,
+    * so VkImagePlaneMemoryRequirementsInfo does not apply. */
+   uint32_t types = MALI_MEMORY_TYPES_HOST_VISIBLE;
+   if (image->vk.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) {
+      types = MALI_MEMORY_TYPES_TRANSIENT;
+      if (image->vk.tiling == VK_IMAGE_TILING_LINEAR)
+         types |= MALI_MEMORY_TYPES_HOST_VISIBLE;
+   }
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
       .size = image->size,
       .alignment = MALI_IMAGE_ALIGNMENT,
-      .memoryTypeBits = (image->vk.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) ?
-                           MALI_MEMORY_TYPES_TRANSIENT : MALI_MEMORY_TYPES_HOST_VISIBLE,
+      .memoryTypeBits = types,
    };
 
    vk_foreach_struct(stype, ext, pMemoryRequirements->pNext) {

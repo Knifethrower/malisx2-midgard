@@ -552,6 +552,16 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, struct lower_desc_ctx *ctx)
 
       const uint32_t texture_index =
          shader_desc_idx(ctx, set, binding, MALI_SUBDESC_TEXTURE) + index_imm;
+#if PAN_ARCH == 5
+      /* Midgard's texel fetch takes no texture from a register: v5_txf_ladder
+       * (mali_shader.c) turns this one into fetches with constant indices. */
+      if (index_ssa && (tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms) &&
+          max_idx < MALI_V5_TXF_LADDER_MAX) {
+         nir_tex_instr_add_src(tex, nir_tex_src_texture_offset, index_ssa);
+         tex->texture_index = texture_index;
+         tex->backend_flags = MALI_V5_TXF_LADDER_MARK | (max_idx + 1);
+      } else
+#endif
       if (index_ssa) {
          nir_tex_instr_add_src(tex, nir_tex_src_texture_offset,
                                nir_iadd_imm(b, index_ssa, texture_index));

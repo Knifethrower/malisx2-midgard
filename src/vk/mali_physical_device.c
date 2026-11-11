@@ -530,6 +530,10 @@ get_features(struct vk_features *f, uint32_t arch)
          /* gl_PointSize is clamped to 1..1024 (mali_shader.c), which the
           * tiler draws; the limits are the other arches'. */
          .largePoints = true,
+         /* Register-selected texture and sampler indices (Mesa's
+          * emit_texop_native); Midgard threads run alone, so the index may
+          * differ per invocation. */
+         .shaderSampledImageArrayDynamicIndexing = true,
       };
       return;
    }
@@ -772,7 +776,8 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    const char *const driver_info = driver_info_for_arch(p->arch_major);
 
    *props = (struct vk_properties) {
-      .apiVersion = p->arch_major == 5 ? VK_API_VERSION_1_0 : MALI_API_VERSION,
+      /* Midgard too: Vulkan 1.1 (milestone 8). */
+      .apiVersion = MALI_API_VERSION,
       .driverVersion = driver_version,
       .vendorID = MALI_VENDOR_ID,
       .deviceID = (uint32_t)p->gpu_id,
@@ -957,6 +962,15 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
        * coordinates and 3D continuation dimensions are 16 bits
        * (mali_jm_desc_v7.c): Vulkan's minimum, 65536 texels. */
       props->maxTexelBufferElements = 1u << 16;
+      /* Vulkan 1.1: subgroups of one invocation (legal: Imagination's
+       * conformant driver on the TSP does the same), basic operations
+       * only, in compute, the one stage 1.1 requires. Midgard's compiler
+       * has no subgroup instructions; v5_lower_subgroups (mali_shader.c)
+       * folds them away. */
+      props->subgroupSize = 1;
+      props->subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+      props->subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT;
+      props->subgroupQuadOperationsInAllStages = false;
    }
    if (p->arch_major == 11) {
       props->maxClipDistances = MALI_V11_MAX_CLIP_DISTANCES;

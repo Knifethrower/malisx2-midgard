@@ -473,6 +473,10 @@ device_extensions_for_arch(uint32_t arch)
       /* Flags only (mali_pipeline.c, shared). CTS api.object_management
        * enables it on every device below 1.3, without checking. */
       ext.EXT_pipeline_creation_cache_control = true;
+      /* Every pass already renders through the driver's dynamic rendering
+       * (Mesa's render passes lower to it), as on the other arches. */
+      ext.KHR_dynamic_rendering = true;
+      ext.KHR_depth_stencil_resolve = true;
    }
    return ext;
 }
@@ -534,6 +538,17 @@ get_features(struct vk_features *f, uint32_t arch)
           * emit_texop_native); Midgard threads run alone, so the index may
           * differ per invocation. */
          .shaderSampledImageArrayDynamicIndexing = true,
+         /* Vulkan 1.2's required features (milestone 8). Timelines are
+          * Mesa's emulated ones over the binary sync (mali_sync.c), as on
+          * every arch; imageless framebuffers and std430 uniform buffers
+          * are common code; with subgroups of one, extended types and a
+          * dynamic broadcast id add nothing to basic operations. */
+         .timelineSemaphore = true,
+         .dynamicRendering = true,
+         .imagelessFramebuffer = true,
+         .uniformBufferStandardLayout = true,
+         .shaderSubgroupExtendedTypes = true,
+         .subgroupBroadcastDynamicId = true,
       };
       return;
    }
@@ -776,7 +791,7 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    const char *const driver_info = driver_info_for_arch(p->arch_major);
 
    *props = (struct vk_properties) {
-      /* Midgard too: Vulkan 1.1 (milestone 8). */
+      /* Midgard: Vulkan 1.2 below (milestone 8). */
       .apiVersion = MALI_API_VERSION,
       .driverVersion = driver_version,
       .vendorID = MALI_VENDOR_ID,
@@ -971,6 +986,10 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       props->subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
       props->subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT;
       props->subgroupQuadOperationsInAllStages = false;
+      /* Vulkan 1.2 (milestone 8), as the G31: integer colour attachments
+       * render single-sampled (mali_formats.c). */
+      props->apiVersion = MALI_API_VERSION_V7;
+      props->framebufferIntegerColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
    }
    if (p->arch_major == 11) {
       props->maxClipDistances = MALI_V11_MAX_CLIP_DISTANCES;

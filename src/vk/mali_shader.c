@@ -2264,13 +2264,43 @@ compile_nir(struct mali_device *dev, nir_shader *nir,
    struct util_dynarray binary;
    util_dynarray_init(&binary, NULL);
    char why[160];
+#if PAN_ARCH == 5
+   /* Over 8 work registers a Midgard shader runs half the threads: a clone
+    * for a second try that reloads buffer values inside loops (Mesa's
+    * midgard_remat_loop_loads; vkQuake's GPU lightmap update, 10 -> 8). */
+   nir_shader *retry = nir_shader_clone(NULL, nir);
+   const struct pan_shader_info info_in = s->info;
+#endif
    enum mali_compile_status st =
       mali_compile_nir(nir, &inputs, &binary, &s->info, why, sizeof(why));
    if (st != MALI_COMPILE_OK) {
+#if PAN_ARCH == 5
+      ralloc_free(retry);
+#endif
       util_dynarray_fini(&binary);
       return vk_errorf(dev, VK_ERROR_INVALID_SHADER_NV, "%s shader: %s",
                        mesa_shader_stage_name(nir->info.stage), why);
    }
+#if PAN_ARCH == 5
+   if (s->info.work_reg_count > 8) {
+      struct pan_compile_inputs inputs2 = inputs;
+      inputs2.midgard_remat_loop_loads = true;
+      struct pan_shader_info info2 = info_in;
+      struct util_dynarray binary2;
+      util_dynarray_init(&binary2, NULL);
+      char why2[160];
+      if (mali_compile_nir(retry, &inputs2, &binary2, &info2, why2, sizeof(why2)) ==
+             MALI_COMPILE_OK &&
+          info2.work_reg_count <= 8) {
+         util_dynarray_fini(&binary);
+         binary = binary2;
+         s->info = info2;
+      } else {
+         util_dynarray_fini(&binary2);
+      }
+   }
+   ralloc_free(retry);
+#endif
 
    #if PAN_ARCH != 5
    /* The FAU size including promoted constants (info counts 32-bit

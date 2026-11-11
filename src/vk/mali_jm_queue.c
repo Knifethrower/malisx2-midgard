@@ -188,6 +188,49 @@ record_fault(struct mali_device *dev, const struct kb_jm_event *ev, const char *
    mali_device_record_fault(dev, &f);
 }
 
+#if PAN_ARCH == 5
+/* Midgard bring-up: on a job fault, what each job of the chain says. */
+static uint64_t v5_atom_jc[256];
+
+static void
+v5_dump_chain(uint64_t jc)
+{
+   for (unsigned n = 0; jc && n < 32; n++) {
+      const uint32_t *h = (const uint32_t *)(uintptr_t)jc;
+      const uint64_t fault = h[2] | ((uint64_t)h[3] << 32);
+      const uint64_t next = h[6] | ((uint64_t)h[7] << 32);
+      mesa_loge("midgard job %u @%llx: status 0x%x first-incomplete 0x%x fault 0x%llx type %u "
+                "index %u dep1 %u dep2 %u", n, (unsigned long long)jc, h[0], h[1],
+                (unsigned long long)fault, (h[4] >> 1) & 0x7f, h[4] >> 16, h[5] & 0xffff,
+                h[5] >> 16);
+      if (((h[4] >> 1) & 0x7f) == 7) {
+         /* A Tiler job: its fragment Renderer State, Blend and code. */
+         const uint64_t st = h[16 + 14] | ((uint64_t)h[16 + 15] << 32);
+         const uint32_t *r = (const uint32_t *)(uintptr_t)st;
+         for (unsigned i = 0; i < 24; i += 8)
+            mesa_loge("  rsd+%03x: %08x %08x %08x %08x %08x %08x %08x %08x", i * 4, r[i], r[i + 1],
+                      r[i + 2], r[i + 3], r[i + 4], r[i + 5], r[i + 6], r[i + 7]);
+         const uint32_t *c = (const uint32_t *)(uintptr_t)((r[0] | ((uint64_t)r[1] << 32)) & ~15ull);
+         for (unsigned i = 0; i < 16; i += 8)
+            mesa_loge("  code+%03x: %08x %08x %08x %08x %08x %08x %08x %08x", i * 4, c[i], c[i + 1],
+                      c[i + 2], c[i + 3], c[i + 4], c[i + 5], c[i + 6], c[i + 7]);
+      }
+      if (fault && h[0] != 1) {
+         const uint32_t *f = (const uint32_t *)(uintptr_t)(fault & ~63ull);
+         for (unsigned i = 0; i < 48; i += 8)
+            mesa_loge("  fault+%03x: %08x %08x %08x %08x %08x %08x %08x %08x", i * 4, f[i], f[i + 1],
+                      f[i + 2], f[i + 3], f[i + 4], f[i + 5], f[i + 6], f[i + 7]);
+      }
+      if (h[0] != 0 && h[0] != 1) {
+         for (unsigned i = 8; i < 48; i += 8)
+            mesa_loge("  +%03x: %08x %08x %08x %08x %08x %08x %08x %08x", i * 4, h[i], h[i + 1],
+                      h[i + 2], h[i + 3], h[i + 4], h[i + 5], h[i + 6], h[i + 7]);
+      }
+      jc = next;
+   }
+}
+#endif
+
 static void
 process_event(struct mali_device *dev, const struct kb_jm_event *ev)
 {
@@ -223,6 +266,10 @@ process_event(struct mali_device *dev, const struct kb_jm_event *ev)
          mesa_logw("malisx2: a waited sync file signalled an error (submission %llu); "
                    "continuing", (unsigned long long)ev->udata[0]);
       } else {
+#if PAN_ARCH == 5
+         v5_dump_chain(v5_atom_jc[(n - 1) & 0xff]);
+         v5_dump_chain(v5_atom_jc[n & 0xff]);
+#endif
          char what[VK_MAX_DESCRIPTION_SIZE];
          snprintf(what, sizeof(what), "%s: %s atom %u (submission %llu)",
                   event_code_name(ev->event_code), atom_kind_name(kind), n,
@@ -613,6 +660,9 @@ build_atom(struct mali_device *dev, enum mali_jm_atom_kind kind, uint8_t slot,
    memset(a, 0, sizeof(*a));
    a->seq_nr = b->seq;
    a->jc = jc;
+#if PAN_ARCH == 5
+   v5_atom_jc[num] = jc;
+#endif
    if (fence) {
       b->fences[i] = *fence;
       a->jc = (uint64_t)(uintptr_t)&b->fences[i];
@@ -814,7 +864,7 @@ stage_gate(VkPipelineStageFlags2 mask)
 static struct mali_sync *
 to_sync(struct vk_sync *s)
 {
-   assert(s->type == &MALI_PER_ARCH(sync_type) || MALI_PER_ARCH(sync_is_timeline_point)(s));
+   assert(MALI_PER_ARCH(sync_is_binary)(s) || MALI_PER_ARCH(sync_is_timeline_point)(s));
    return container_of(s, struct mali_sync, vk);
 }
 

@@ -41,6 +41,10 @@
 #include "genxml/gen_macros.h"
 
 #include "mali_blend.h"
+#if PAN_ARCH == 5
+#include "panfrost/compiler/midgard/midgard_quirks.h"
+#include "pan_format.h"
+#endif
 
 #include <string.h>
 
@@ -66,6 +70,7 @@
 #define BLEND_CODE_ALIGN 128
 
 struct blend_shader {
+   uint32_t first_tag; /* Midgard: the entry bundle tag, part of the address */
    struct mali_blend_shader_key key;
    struct mali_bo_ref code;
 };
@@ -107,6 +112,7 @@ shader_format(enum pipe_format format)
  * target `rt` (pan_blend_get_internal_desc). The shader's own tile read
  * and BLEND use it. On v7 its conversion also names the register format
  * of `dest_type`, the type the shader blends in. */
+#if PAN_ARCH >= 6
 static uint64_t
 opaque_internal_desc(enum pipe_format format, unsigned rt, nir_alu_type dest_type)
 {
@@ -127,6 +133,7 @@ opaque_internal_desc(enum pipe_format format, unsigned rt, nir_alu_type dest_typ
    }
    return res.opaque[0] | ((uint64_t)res.opaque[1] << 32);
 }
+#endif
 
 nir_shader *
 MALI_PER_ARCH(blend_shader_nir)(const struct mali_blend_shader_key *key)
@@ -143,13 +150,22 @@ MALI_PER_ARCH(blend_shader_nir)(const struct mali_blend_shader_key *key)
    /* Blend in a type that loses no precision; 8-bit channels are blended
     * as 16-bit (the conversion hardware does the rest). */
    nir_alu_type dest_type = pan_unpacked_type_for_format(desc);
-   if (nir_alu_type_get_type_size(dest_type) == 8)
+   if (PAN_ARCH >= 6 && nir_alu_type_get_type_size(dest_type) == 8)
       dest_type = nir_alu_type_get_base_type(dest_type) | 16;
+#if PAN_ARCH == 5
+   /* A native packed target (RGB10A2): a 32-bit load is the raw word, so
+    * blend it in fp16, which holds 10 bits. The store packs from fp32. */
+   const bool v5_native_packed = dest_type == nir_type_float32 && !desc->is_array &&
+                                 !util_format_is_float(format);
+   if (v5_native_packed)
+      dest_type = nir_type_float16;
+#endif
    const unsigned dest_bits = nir_alu_type_get_type_size(dest_type);
    const nir_alu_type dest_base = nir_alu_type_get_base_type(dest_type);
 
-   const nir_alu_type src0_type = key->src0_type ? key->src0_type : nir_type_float32;
-   const nir_alu_type src1_type = key->src1_type ? key->src1_type : nir_type_float32;
+   /* Midgard's colour registers are always 32-bit floats here (panfrost). */
+   const nir_alu_type src0_type = PAN_ARCH >= 6 && key->src0_type ? key->src0_type : nir_type_float32;
+   const nir_alu_type src1_type = PAN_ARCH >= 6 && key->src1_type ? key->src1_type : nir_type_float32;
 
    nir_def *src0 = nir_load_blend_input_pan(
       b, 4, nir_alu_type_get_type_size(src0_type),
@@ -162,11 +178,13 @@ MALI_PER_ARCH(blend_shader_nir)(const struct mali_blend_shader_key *key)
       .io_semantics.dual_source_blend_index = 1, .io_semantics.num_slots = 1,
       .dest_type = src1_type);
 
-   /* The conversion hardware saturates integer stores itself. */
+   /* The conversion hardware saturates integer stores itself; on Midgard the
+    * blend shader is responsible for it. */
+   const bool saturate = PAN_ARCH <= 5 && dest_base != nir_type_float;
    src0 = nir_convert_with_rounding(b, src0, dest_base, dest_type, nir_rounding_mode_undef,
-                                    false);
+                                    saturate);
    src1 = nir_convert_with_rounding(b, src1, dest_base, dest_type, nir_rounding_mode_undef,
-                                    false);
+                                    saturate);
 
    if (key->alpha_to_one && dest_base == nir_type_float) {
       nir_def *one = nir_imm_floatN_t(b, 1.0, dest_bits);
@@ -174,12 +192,18 @@ MALI_PER_ARCH(blend_shader_nir)(const struct mali_blend_shader_key *key)
       src1 = nir_vector_insert_imm(b, src1, one, 3);
    }
 
+#if PAN_ARCH == 5
+   nir_def *dest = nir_load_output(b, 4, dest_bits, nir_imm_int(b, 0), .dest_type = dest_type,
+                                   .io_semantics.location = FRAG_RESULT_DATA0 + key->rt,
+                                   .io_semantics.num_slots = 1);
+#else
    const uint64_t opaque = opaque_internal_desc(format, key->rt, dest_type);
    nir_def *sample = key->nr_samples > 1 ? nir_load_sample_id(b) : nir_imm_int(b, 0);
    nir_def *dest = nir_load_tile_pan(
       b, 4, dest_bits, pan_nir_tile_rt_sample(b, nir_imm_int(b, key->rt), sample),
       pan_nir_tile_default_coverage(b), nir_imm_int(b, opaque >> 32), .dest_type = dest_type,
       .io_semantics.location = FRAG_RESULT_DATA0 + key->rt, .io_semantics.num_slots = 1);
+#endif
 
    const struct mali_blend_eq *eq = &key->eq;
    nir_def *color = src0;
@@ -203,12 +227,21 @@ MALI_PER_ARCH(blend_shader_nir)(const struct mali_blend_shader_key *key)
    /* Channels the format does not have are not written. */
    color = nir_color_mask(b, color, nir_undef(b, 4, dest_bits), util_format_colormask(desc));
 
+#if PAN_ARCH == 5
+   if (color != dest) {
+      nir_store_output(b, v5_native_packed ? nir_f2f32(b, color) : color, nir_imm_int(b, 0),
+                       .src_type = v5_native_packed ? nir_type_float32 : dest_type,
+                       .io_semantics.location = FRAG_RESULT_DATA0 + key->rt,
+                       .io_semantics.num_slots = 1);
+   }
+#else
    if (color != dest) {
       nir_blend_pan(b, nir_load_cumulative_coverage_pan(b), nir_imm_int64(b, opaque), color,
                     .src_type = dest_type, .io_semantics.location = FRAG_RESULT_DATA0 + key->rt,
                     .io_semantics.num_slots = 1);
    }
    nir_blend_return_pan(b);
+#endif
 
    b->shader->info.io_lowered = true;
    return b->shader;
@@ -217,14 +250,20 @@ MALI_PER_ARCH(blend_shader_nir)(const struct mali_blend_shader_key *key)
 /* The blend constants are the first four 32-bit FAU words of the fragment
  * shader that calls the blend shader (panvk lower_load_blend_const). */
 static bool
-lower_blend_const(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+lower_blend_const(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
    if (intr->intrinsic != nir_intrinsic_load_blend_const_color_rgba)
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
+#if PAN_ARCH == 5
+   /* Midgard: panfrost's way, the values in the shader. */
+   const float *k = ((const struct mali_blend_shader_key *)data)->constants;
+   nir_def *c = nir_imm_vec4(b, k[0], k[1], k[2], k[3]);
+#else
    nir_def *c = nir_load_push_constant(b, intr->def.num_components, intr->def.bit_size,
                                        nir_imm_int(b, 0));
+#endif
    nir_def_replace(&intr->def, c);
    return true;
 }
@@ -264,6 +303,9 @@ MALI_PER_ARCH(blend_shaders_prepare)(struct mali_device *dev, struct mali_graphi
    for (unsigned i = 0; i < bk->rt_count && i < MALI_MAX_RTS; i++) {
       if (bk->blend[i].mode != MALI_BLEND_RT_SHADER)
          continue;
+      /* Midgard compiles these at draw time, with the constants' values. */
+      if (PAN_ARCH == 5 && bk->blend[i].constant_mask)
+         continue;
       const enum pipe_format format = vk_format_to_pipe_format(bk->blend[i].format);
       struct mali_blend_shader_key key;
       MALI_PER_ARCH(blend_shader_key_init)(&key, bk, i, format, samples, &p->fs->info);
@@ -278,12 +320,12 @@ MALI_PER_ARCH(blend_shaders_prepare)(struct mali_device *dev, struct mali_graphi
 
 static VkResult
 compile_blend_shader(struct mali_device *dev, const struct mali_blend_shader_key *key,
-                     struct mali_bo_ref *code)
+                     struct mali_bo_ref *code, uint32_t *first_tag)
 {
    const struct mali_physical_device *pdev = mali_device_physical(dev);
    nir_shader *nir = MALI_PER_ARCH(blend_shader_nir)(key);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_blend_const, nir_metadata_control_flow,
-            NULL);
+            (void *)key);
 
    struct pan_compile_inputs inputs = {
       .arch = pdev->arch,
@@ -295,6 +337,14 @@ compile_blend_shader(struct mali_device *dev, const struct mali_blend_shader_key
    struct pan_shader_info info;
    memset(&info, 0, sizeof(info));
    pan_preprocess_nir(nir, inputs.arch);
+#if PAN_ARCH == 5
+   /* Midgard packs the colour for the tile buffer here (panfrost). */
+   enum pipe_format rt_formats[8] = {PIPE_FORMAT_NONE};
+   rt_formats[key->rt] = key->format;
+   NIR_PASS(_, nir, pan_nir_lower_framebuffer, rt_formats, pan_raw_format_mask_midgard(rt_formats),
+            MAX2(key->nr_samples, 1),
+            midgard_get_quirks(pdev->model->gpu_prod_id) & MIDGARD_BROKEN_BLEND_LOADS);
+#endif
    pan_postprocess_nir(nir, &inputs, &info);
 
    struct util_dynarray bin;
@@ -318,6 +368,11 @@ compile_blend_shader(struct mali_device *dev, const struct mali_blend_shader_key
    memcpy(code->cpu, bin.data, bin.size);
    memset((uint8_t *)code->cpu + bin.size, 0, padded - bin.size);
    util_dynarray_fini(&bin);
+#if PAN_ARCH == 5
+   *first_tag = info.midgard.first_tag;
+#else
+   *first_tag = 0;
+#endif
    return VK_SUCCESS;
 }
 
@@ -343,17 +398,18 @@ MALI_PER_ARCH(blend_shader_get)(struct mali_device *dev, const struct mali_blend
 
    struct hash_entry *he = _mesa_hash_table_search(cache->ht, key);
    if (he) {
-      *addr = ((struct blend_shader *)he->data)->code.gpu_va;
+      *addr = ((struct blend_shader *)he->data)->code.gpu_va |
+              ((struct blend_shader *)he->data)->first_tag;
    } else {
       struct blend_shader *bs = calloc(1, sizeof(*bs));
       if (!bs) {
          result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
       } else {
          bs->key = *key;
-         result = compile_blend_shader(dev, key, &bs->code);
+         result = compile_blend_shader(dev, key, &bs->code, &bs->first_tag);
          if (result == VK_SUCCESS) {
             _mesa_hash_table_insert(cache->ht, &bs->key, bs);
-            *addr = bs->code.gpu_va;
+            *addr = bs->code.gpu_va | bs->first_tag;
          } else {
             free(bs);
          }

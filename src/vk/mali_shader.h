@@ -55,6 +55,12 @@ struct vk_pipeline_robustness_state;
 
 #define MALI_MAX_RTS 8
 #define MALI_MAX_VS_ATTRIBS 16
+#ifdef PAN_ARCH
+/* The first of a vertex shader's image attributes: behind the vertex
+ * attributes and, on Midgard, behind gl_VertexID and gl_InstanceID
+ * (attributes 16 and 17, PAN_VERTEX_ID). */
+#define MALI_VS_IMG_ATTRIB_BASE (PAN_ARCH == 5 ? MALI_MAX_VS_ATTRIBS + 2 : MALI_MAX_VS_ATTRIBS)
+#endif
 #define MALI_MAX_PUSH_CONSTANTS_SIZE 256
 #define MALI_FAU_WORD_SIZE 8
 #define MALI_FAU_WORD_COUNT 64
@@ -109,6 +115,13 @@ struct mali_graphics_sysvals {
        * words keep their offsets. */
       int32_t raw_vertex_offset;
    } vs;
+   /* v7 multiview: the view this draw's jobs are for. The v7 draw runs
+    * once per view of the pass's view mask, into that view's layer
+    * (mali_jm_cmd_draw_v7.c), as panvk does before v10. */
+   struct {
+      uint32_t view_index;
+      uint32_t _pad;
+   } mv;
    union {
       struct {
          mali_aligned_u64 blend_descs[MALI_MAX_RTS];
@@ -215,7 +228,7 @@ mali_sysval_word(const void *sysvals, size_t size, unsigned w)
 /* One pushed 64-bit word: bytes [offset, offset + 8) of the dynamic buffer
  * in driver-table copy `dyn` (index into mali_shader_desc_info::dyn_bufs). */
 struct mali_ubo_push_word {
-   uint16_t dyn;
+   uint16_t dyn;   /* the dynamic buffer; on v7 the UBO table entry */
    uint16_t offset;
 };
 
@@ -447,10 +460,12 @@ mali_shader_code_va(const struct mali_shader *s)
 /* The cache object operations, per arch (a v9 shader object uploads and
  * builds v9 SPDs); also the physical device's pipeline_cache_import_ops
  * entry. */
+extern const struct vk_pipeline_cache_object_ops mali_v5_shader_cache_ops;
 extern const struct vk_pipeline_cache_object_ops mali_v7_shader_cache_ops;
 extern const struct vk_pipeline_cache_object_ops mali_v9_shader_cache_ops;
 extern const struct vk_pipeline_cache_object_ops mali_v11_shader_cache_ops;
 /* NULL-terminated lists for vk_physical_device::pipeline_cache_import_ops. */
+extern const struct vk_pipeline_cache_object_ops *const mali_v5_pipeline_cache_import_ops[];
 extern const struct vk_pipeline_cache_object_ops *const mali_v7_pipeline_cache_import_ops[];
 extern const struct vk_pipeline_cache_object_ops *const mali_v9_pipeline_cache_import_ops[];
 extern const struct vk_pipeline_cache_object_ops *const mali_v11_pipeline_cache_import_ops[];
@@ -484,6 +499,12 @@ struct mali_shader_compile_info {
     * early depth/stencil and pixel kill unless it writes depth or
     * stencil: it gets no ATEST in that case, as panvk's frame shaders. */
    bool meta;
+   /* Midgard, an internal fragment shader: its targets' formats. */
+   const uint16_t *v5_rt_formats;
+   /* Vertex: the linked fragment shader's noperspective mask, when the
+    * pipeline has one; otherwise the shader reads it from a system value. */
+   uint32_t noperspective;
+   bool noperspective_known;
 };
 
 /* The fragment shader keeps its second colour output (location 0,
@@ -501,10 +522,9 @@ MALI_PER_ARCH_DECL(void, shader_preprocess, (struct mali_device *dev, nir_shader
 
 /*
  * Lower, compile (kraid on v9 and v11, Mesa's Bifrost backend on v7),
- * upload. A vertex shader reads the fragment shader's noperspective mask
- * from the vs.noperspective_varyings system value, so it does not depend
- * on the fragment shader. On success *out holds one reference and its
- * cache key is key. VK_ERROR_INVALID_SHADER_NV if the compiler refuses the
+ * upload. A vertex shader takes the fragment shader's noperspective mask
+ * from info, or else from the vs.noperspective_varyings system value. On
+ * success *out holds one reference and its cache key is key. VK_ERROR_INVALID_SHADER_NV if the compiler refuses the
  * shader (logged).
  */
 MALI_PER_ARCH_DECL(VkResult, shader_compile,

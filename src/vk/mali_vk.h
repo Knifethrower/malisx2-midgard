@@ -36,7 +36,13 @@
 
 /* The Vulkan version we implement: ARMSX2 needs 1.1 and uses nothing
  * newer. */
+/* The process's device memory, for VK_EXT_memory_budget (mali_device_memory.c). */
+extern uint64_t mali_heap_used;
+
 #define MALI_API_VERSION VK_MAKE_API_VERSION(0, 1, 1, VK_HEADER_VERSION)
+/* v7 devices report Vulkan 1.2 (mali_physical_device.c); the instance
+ * reports the highest any device does. */
+#define MALI_API_VERSION_V7 VK_MAKE_API_VERSION(0, 1, 2, VK_HEADER_VERSION)
 
 /* One queue family, one queue. */
 #define MALI_QUEUE_COUNT 1
@@ -81,6 +87,12 @@ struct mali_physical_device {
     * model's architecture minor version. */
    const struct pan_model *model;
 
+   /* The GPU decodes and writes AFBC. False on the Mali-G31, where AFBC is
+    * a build option of the part: the H700's faults a fragment job that
+    * writes an AFBC render target (DATA_INVALID_FAULT), and kbase gives
+    * no AFBC_FEATURES property to tell builds apart. */
+   bool afbc;
+
    VkPhysicalDeviceMemoryProperties memory;
    uint64_t timestamp_hz;              /* 0: no timestamps */
 
@@ -104,6 +116,9 @@ struct mali_physical_device {
     * first use; mali_wsi_linux.c). */
    int drm_fd;
    struct gbm_device *gbm;
+   /* VK_KHR_display on a framebuffer device when there is no DRM node, or
+    * NULL (mali_wsi_fbdev.c). */
+   struct mali_fbdev *fbdev;
 #endif
 };
 
@@ -123,6 +138,10 @@ void mali_wsi_finish(struct mali_physical_device *pdev);
 VkResult mali_wsi_alloc_scanout(struct mali_physical_device *pdev, VkFormat format,
                                 unsigned width, unsigned height, uint32_t *stride,
                                 uint64_t *size, int *fd);
+/* VK_KHR_display on /dev/fb0 when no DRM node was found (mali_wsi_fbdev.c),
+ * called by mali_wsi_init and mali_wsi_finish. */
+void mali_wsi_fbdev_init(struct mali_physical_device *pdev);
+void mali_wsi_fbdev_finish(struct mali_physical_device *pdev);
 #endif
 
 /* The deviceName for a GPU, or false if it is not a GPU this driver was
@@ -161,6 +180,13 @@ enum mali_meta_shader {
    MALI_META_QUERY_COPY,  /* vkCmdCopyQueryPoolResults, one invocation per query */
    MALI_META_QUERY_COPY_SUM, /* the same for pools whose query is a sum of
                               * counters (v7 occlusion: one per shader core) */
+   /* v7 indirect draws and dispatches (mali_jm_indirect_v7.c): the job
+    * that fills in a draw's or dispatch's jobs from the indirect command. */
+   MALI_META_V7_DRAW_INDIRECT,
+   MALI_META_V7_DRAW_INDEXED_INDIRECT_8,
+   MALI_META_V7_DRAW_INDEXED_INDIRECT_16,
+   MALI_META_V7_DRAW_INDEXED_INDIRECT_32,
+   MALI_META_V7_DISPATCH_INDIRECT,
    MALI_META_COUNT,
 };
 
@@ -193,6 +219,11 @@ VK_DEFINE_HANDLE_CASTS(mali_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)
 struct mali_device {
    struct vk_device vk;
 
+   /* The driver's own command entry points: secondary command buffers are
+    * recorded into Mesa's vk_cmd_queue and replayed into the primary by
+    * vkCmdExecuteCommands; primaries call these (vk.command_dispatch_table). */
+   struct vk_device_dispatch_table cmd_dispatch;
+
    /* This device's kbase context (a VkDevice owns one, as in the blob). */
    struct mali_kbase *kbase;
 
@@ -223,6 +254,10 @@ struct mali_device {
    /* Internal shaders, compiled on first use. */
    simple_mtx_t meta_lock;
    struct mali_shader *meta[MALI_META_COUNT];
+   /* v7: the size of the varying heap a command buffer with indirect
+    * draws gets (mali_jm_indirect_v7.c), 0 until the first; doubled after
+    * a heap ran out. */
+   uint32_t v7_indirect_heap_size;
    /* Internal fragment shaders (mali_cmd_meta_gfx.c), by key. */
    void *meta_gfx;
    /* Blend shaders (mali_blend.c), by key. Under meta_lock. */
@@ -285,8 +320,8 @@ struct mali_device {
       uint32_t shader_cache_hits;
    } pipeline_stats;
 
-   /* VkEvent words (mali_event.h), host-visible. Command-stream frontend
-    * (v11) only; set up by mali_event_pool_init. */
+   /* VkEvent words (mali_event.h), host-visible, every arch; set up by
+    * mali_event_pool_init. */
    struct mali_bo_pool event_pool;
 };
 
@@ -315,17 +350,25 @@ MALI_PER_JM_ARCH_DECL(VkResult, queue_init, (struct mali_device *dev, struct mal
 MALI_PER_JM_ARCH_DECL(void, queue_finish, (struct mali_device *dev, struct mali_queue *queue));
 MALI_PER_JM_ARCH_DECL(VkResult, queue_submit,
                       (struct vk_queue *vkq, struct vk_queue_submit *submit));
+extern const struct vk_command_buffer_ops mali_v5_cmd_buffer_ops;
 extern const struct vk_command_buffer_ops mali_v7_cmd_buffer_ops;
 extern const struct vk_command_buffer_ops mali_v9_cmd_buffer_ops;
+extern const struct vk_sync_type mali_v5_sync_type;
 extern const struct vk_sync_type mali_v7_sync_type;
 extern const struct vk_sync_type mali_v9_sync_type;
 extern const struct vk_sync_type mali_v11_sync_type;
 
 /* Each arch's sync types, binary first and then the timeline semaphore type
  * wrapped around it (mali_sync.c); the physical device picks by arch. */
+const struct vk_sync_type *const *mali_v5_sync_types(void);
 const struct vk_sync_type *const *mali_v7_sync_types(void);
 const struct vk_sync_type *const *mali_v9_sync_types(void);
 const struct vk_sync_type *const *mali_v11_sync_types(void);
+/* The same without sync-file import/export, for kernels without sync files. */
+const struct vk_sync_type *const *mali_v5_sync_types_no_sync_file(void);
+const struct vk_sync_type *const *mali_v7_sync_types_no_sync_file(void);
+const struct vk_sync_type *const *mali_v9_sync_types_no_sync_file(void);
+const struct vk_sync_type *const *mali_v11_sync_types_no_sync_file(void);
 
 static inline struct mali_physical_device *
 mali_device_physical(struct mali_device *dev)
@@ -393,6 +436,10 @@ void mali_cpuprof_part(enum mali_cpuprof_part part, uint64_t t0);
 typedef void(VKAPI_PTR *PFN_vkCmdSetIndexRangeMALISX2)(VkCommandBuffer commandBuffer,
                                                       uint32_t firstIndex, uint32_t indexCount,
                                                       uint32_t minIndex, uint32_t maxIndex);
+VKAPI_ATTR void VKAPI_CALL mali_v5_CmdSetIndexRangeMALISX2(VkCommandBuffer commandBuffer,
+                                                           uint32_t firstIndex,
+                                                           uint32_t indexCount,
+                                                           uint32_t minIndex, uint32_t maxIndex);
 VKAPI_ATTR void VKAPI_CALL mali_v7_CmdSetIndexRangeMALISX2(VkCommandBuffer commandBuffer,
                                                            uint32_t firstIndex,
                                                            uint32_t indexCount,

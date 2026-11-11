@@ -47,8 +47,8 @@ query_pool_alloc(struct mali_device *dev, struct mali_query_pool *pool, VkQueryT
    /* One buffer, a query's counters then its availability word in a slot
     * of a multiple of 16 bytes: 16 for one counter. */
    uint32_t counters = 1;
-#if PAN_ARCH == 7
-   /* Bifrost's fragment hardware counts into one 64-bit entry per shader
+#if PAN_ARCH == 7 || PAN_ARCH == 5
+   /* Midgard's and Bifrost's fragment hardware counts into one 64-bit entry per shader
     * core ID, up to the highest core present (mali_query.h). Mesa's
     * pan_query_core_id_range. */
    if (type == VK_QUERY_TYPE_OCCLUSION)
@@ -159,6 +159,26 @@ MALI_PER_ARCH(DestroyQueryPool)(VkDevice _device, VkQueryPool _pool,
    if (pool->avail_bo.size)
       mali_kbase_free(dev->kbase, &pool->avail_bo);
    vk_query_pool_destroy(&dev->vk, pAllocator, &pool->vk);
+}
+
+/* vkResetQueryPool (VK_EXT_host_query_reset): the host zeroes each query's
+ * counters and its availability word. The pool is uncached device memory,
+ * so the stores need no flush; the application must not reset a query the
+ * device may still be using (Vulkan). */
+VKAPI_ATTR void VKAPI_CALL
+MALI_PER_ARCH(ResetQueryPool)(VkDevice _device, VkQueryPool _pool, uint32_t firstQuery,
+                              uint32_t queryCount)
+{
+   VK_FROM_HANDLE(mali_query_pool, pool, _pool);
+
+   for (uint32_t q = firstQuery; q < firstQuery + queryCount; q++) {
+      volatile uint64_t *v =
+         (volatile uint64_t *)(pool->val_cpu + (uint64_t)q * pool->val_stride);
+      for (uint32_t i = 0; i < pool->val_count; i++)
+         v[i] = 0;
+      *mali_query_avail_cpu(pool, q) = 0;
+   }
+   __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 
 /* Waits for the availability word to become non-zero. With dev->lock not

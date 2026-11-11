@@ -173,6 +173,10 @@ slab_release(struct mali_device *dev, struct mali_cmd_slab *s)
 static void
 release_memory(struct mali_cmd_buffer *cmd)
 {
+#if PAN_ARCH < 9
+   /* Before its memory goes: whether the indirect draws' heap ran out. */
+   mali_v7_indirect_heap_check(cmd);
+#endif
    list_for_each_entry_safe(struct mali_cmd_slab, s, &cmd->slabs, link) {
       list_del(&s->link);
       slab_release(cmd->dev, s);
@@ -295,6 +299,10 @@ job_is_tiler_side(enum mali_job_type type)
    return type == MALI_JOB_TYPE_MALLOC_VERTEX || type == MALI_JOB_TYPE_FULLSCREEN ||
           type == MALI_JOB_TYPE_TILER;
 #else
+#if PAN_ARCH >= 6
+   if (type == MALI_JOB_TYPE_INDEXED_VERTEX)
+      return true;
+#endif
    /* v7 has no Malloc Vertex or Fullscreen jobs: a draw is a Vertex job
     * (compute side) and a Tiler job that depends on it. */
    return type == MALI_JOB_TYPE_TILER;
@@ -355,9 +363,9 @@ mali_v7_link_tilers(struct mali_cmd_buffer *cmd, unsigned keep)
 }
 #endif
 
-struct mali_ptr
-mali_jm_cmd_add_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c,
-                    enum mali_job_type type, unsigned size, bool barrier, uint16_t dep1)
+static struct mali_ptr
+add_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c, struct mali_ptr at,
+        enum mali_job_type type, unsigned size, bool barrier, uint16_t dep1)
 {
 #if PAN_ARCH < 9
    /* Every job but a draw's copy jobs and its Vertex job, which go in
@@ -383,12 +391,28 @@ mali_jm_cmd_add_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c,
       c->pending = 0;
    }
 
-   struct mali_ptr job = mali_cmd_alloc(cmd, size, 128);
+   struct mali_ptr job = at.cpu ? at : mali_cmd_alloc(cmd, size, 128);
    if (!job.cpu)
       return job;
    link_job(cmd, c, job, type, barrier, dep1);
    return job;
 }
+
+struct mali_ptr
+mali_jm_cmd_add_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c,
+                    enum mali_job_type type, unsigned size, bool barrier, uint16_t dep1)
+{
+   return add_job(cmd, c, (struct mali_ptr){0}, type, size, barrier, dep1);
+}
+
+#if PAN_ARCH < 9
+struct mali_ptr
+mali_jm_cmd_add_job_at(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c, struct mali_ptr job,
+                       enum mali_job_type type, bool barrier, uint16_t dep1)
+{
+   return add_job(cmd, c, job, type, 0, barrier, dep1);
+}
+#endif
 
 bool
 mali_jm_cmd_write_value(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c,
@@ -405,7 +429,9 @@ mali_jm_cmd_write_value(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c,
    pan_section_pack(j.cpu, WRITE_VALUE_JOB, PAYLOAD, p) {
       p.address = addr;
       p.type = type;
+#if PAN_ARCH >= 6
       p.immediate_value = value;
+#endif
    }
    return true;
 }
@@ -953,8 +979,14 @@ cmd_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
    if (!cmd)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   VkResult result =
-      vk_command_buffer_init(pool, &cmd->vk, &MALI_PER_ARCH(cmd_buffer_ops), level);
+   /* A secondary records into its vk_cmd_queue (see mali_device.c). */
+   VkResult result = vk_command_buffer_init_with_params(
+      &cmd->vk, &(struct vk_command_buffer_init_params){
+                   .pool = pool,
+                   .ops = &MALI_PER_ARCH(cmd_buffer_ops),
+                   .level = level,
+                   .needs_cmd_queue = level == VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+                });
    if (result != VK_SUCCESS) {
       vk_free(&pool->alloc, cmd);
       return result;

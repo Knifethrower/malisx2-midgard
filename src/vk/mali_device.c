@@ -27,6 +27,8 @@
 #include "util/log.h"
 
 #include "vk_alloc.h"
+#include "vk_cmd_enqueue_entrypoints.h"
+#include "vk_common_entrypoints.h"
 #include "vk_util.h"
 
 #include "mali_cmd_buffer.h"
@@ -206,6 +208,7 @@ queue_init(struct mali_device *dev, struct mali_queue *queue,
       return result;
    }
    queue->vk.driver_submit = !jm ? mali_queue_submit
+                             : arch == 5 ? mali_v5_queue_submit
                              : arch == 7 ? mali_v7_queue_submit : mali_v9_queue_submit;
    return VK_SUCCESS;
 }
@@ -245,8 +248,7 @@ device_destroy(struct mali_device *dev, const VkAllocationCallbacks *alloc)
       vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
    mali_device_keys_finish(dev);
    if (dev->kbase) {
-      if (!mali_arch_is_jm(mali_device_physical(dev)->arch))
-         mali_event_pool_finish(dev);
+      mali_event_pool_finish(dev);
       mali_bo_pool_finish(&dev->desc_pool);
       mali_bo_pool_finish(&dev->exec_pool);
    }
@@ -292,6 +294,23 @@ mali_CreateDevice(VkPhysicalDevice physicalDevice,
       container_of(pdev->vk.instance, struct mali_instance, vk);
    VkResult result;
 
+   /* Mesa's feature check skips the structs of a core version the device
+    * is below. Two Vulkan 1.1 structs have no extension of their own, so on
+    * a 1.0 device (Midgard) nothing else refuses them (CTS
+    * api.device_init.create_device_unsupported_features). */
+   if (pdev->vk.properties.apiVersion < VK_API_VERSION_1_1) {
+      vk_foreach_struct_const(stype, ext, pCreateInfo->pNext) {
+         if (stype == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES &&
+             ((const VkPhysicalDeviceProtectedMemoryFeatures *)ext)->protectedMemory &&
+             !pdev->vk.supported_features.protectedMemory)
+            return vk_errorf(pdev, VK_ERROR_FEATURE_NOT_PRESENT, "protectedMemory not supported");
+         if (stype == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES &&
+             ((const VkPhysicalDeviceShaderDrawParametersFeatures *)ext)->shaderDrawParameters &&
+             !pdev->vk.supported_features.shaderDrawParameters)
+            return vk_errorf(pdev, VK_ERROR_FEATURE_NOT_PRESENT, "shaderDrawParameters not supported");
+      }
+   }
+
    struct mali_device *dev =
       vk_zalloc2(&instance->vk.alloc, pAllocator, sizeof(*dev), 8,
                  VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
@@ -306,13 +325,25 @@ mali_CreateDevice(VkPhysicalDevice physicalDevice,
     * stubs. Only the first layer depends on pdev->arch; everything below
     * it is the same table regardless of which GPU this is.
     */
+   const struct vk_device_entrypoint_table *arch_entrypoints =
+      pdev->arch == 5 ? &mali_v5_device_entrypoints
+      : pdev->arch == 7 ? &mali_v7_device_entrypoints
+      : pdev->arch == 9 ? &mali_v9_device_entrypoints
+                        : &mali_v11_device_entrypoints;
+
+   /* Secondary command buffers: every vkCmd* Mesa can queue goes first to
+    * vk_cmd_enqueue_unless_primary_*, which records into a secondary's
+    * vk_cmd_queue (replayed by Mesa's vkCmdExecuteCommands) and passes a
+    * primary's call on to cmd_dispatch, the same layers below without it. */
+   vk_device_dispatch_table_from_entrypoints(&dev->cmd_dispatch, arch_entrypoints, true);
+   vk_device_dispatch_table_from_entrypoints(&dev->cmd_dispatch, &mali_device_entrypoints, false);
+   vk_device_dispatch_table_from_entrypoints(&dev->cmd_dispatch, &vk_common_device_entrypoints, false);
+   vk_device_dispatch_table_from_entrypoints(&dev->cmd_dispatch, &mali_waist_device_entrypoints, false);
+
    struct vk_device_dispatch_table dispatch;
    vk_device_dispatch_table_from_entrypoints(
-      &dispatch,
-      pdev->arch == 7 ? &mali_v7_device_entrypoints
-      : pdev->arch == 9 ? &mali_v9_device_entrypoints
-                        : &mali_v11_device_entrypoints,
-      true);
+      &dispatch, &vk_cmd_enqueue_unless_primary_device_entrypoints, true);
+   vk_device_dispatch_table_from_entrypoints(&dispatch, arch_entrypoints, false);
    vk_device_dispatch_table_from_entrypoints(&dispatch, &mali_device_entrypoints, false);
 #ifndef __ANDROID__
    /* The swapchain and present side of the shared WSI (VK_KHR_display). */
@@ -329,6 +360,7 @@ mali_CreateDevice(VkPhysicalDevice physicalDevice,
    }
    vk_device_dispatch_table_from_entrypoints(&dev->vk.dispatch_table,
                                              &mali_waist_device_entrypoints, false);
+   dev->vk.command_dispatch_table = &dev->cmd_dispatch;
    mali_cpuprof_install(&dev->vk.dispatch_table);
 
    /* The queue requests are checked before the kernel is touched. One
@@ -389,8 +421,7 @@ mali_CreateDevice(VkPhysicalDevice physicalDevice,
     * identical shaders through the device's own in-memory cache. */
    mali_bo_pool_init_exec(&dev->exec_pool, dev->kbase);
    mali_bo_pool_init_desc(&dev->desc_pool, dev->kbase);
-   if (!mali_arch_is_jm(pdev->arch))
-      mali_event_pool_init(dev);
+   mali_event_pool_init(dev);
    mali_device_keys_init(dev);
    /* Frontend-neutral device state: every path below this point that can
     * fail calls device_destroy, which tears this down again, so it must
@@ -404,7 +435,10 @@ mali_CreateDevice(VkPhysicalDevice physicalDevice,
    }
    /* Command buffers and the queue's shared state: the frontend the
     * physical device's arch has (CSF on v11, the job manager on v7 and v9). */
-   if (pdev->arch == 7) {
+   if (pdev->arch == 5) {
+      dev->vk.command_buffer_ops = &mali_v5_cmd_buffer_ops;
+      result = mali_v5_device_init(dev);
+   } else if (pdev->arch == 7) {
       dev->vk.command_buffer_ops = &mali_v7_cmd_buffer_ops;
       result = mali_v7_device_init(dev);
    } else if (pdev->arch == 9) {

@@ -262,7 +262,9 @@ MALI_PER_ARCH_DECL(VkResult, image_view_init_descs,
 static inline unsigned
 mali_image_plane_texture_desc_size(const struct mali_image *image, unsigned layers)
 {
-#if PAN_ARCH < 9
+#if PAN_ARCH == 5
+   return 32 /* the Texture descriptor */ + layers * MAX2(image->vk.samples, 1) * 16;
+#elif PAN_ARCH < 9
    return layers * MAX2(image->vk.samples, 1) * 16;
 #else
    return layers * 32;

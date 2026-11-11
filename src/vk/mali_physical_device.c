@@ -8,6 +8,7 @@
  * the blob's values, including the memory types.
  */
 
+#include "panfrost/compiler/bifrost/bi_quirks.h"
 #include "mali_queue.h"
 #include "mali_vk.h"
 #include "mali_shader.h"
@@ -68,6 +69,8 @@
    "v1.r44p1-malisx2." MALI_VERSION_STRING ".s" MALI_SHADER_CACHE_ID_V9_SHORT
 /* The G52 build (arch 7): the same scheme, ending in the v7 build's own
  * shader cache ID. */
+#define MALI_V5_DRIVER_INFO \
+   "v1.r44p1-malisx2." MALI_VERSION_STRING ".s" MALI_SHADER_CACHE_ID_V5_SHORT
 #define MALI_V7_DRIVER_VERSION MALI_DRIVER_VERSION
 #define MALI_V7_DRIVER_INFO \
    "v1.r44p1-malisx2." MALI_VERSION_STRING ".s" MALI_SHADER_CACHE_ID_V7_SHORT
@@ -75,7 +78,8 @@
 static inline const char *
 driver_info_for_arch(uint32_t arch)
 {
-   return arch == 7 ? MALI_V7_DRIVER_INFO
+   return arch == 5 ? MALI_V5_DRIVER_INFO
+          : arch == 7 ? MALI_V7_DRIVER_INFO
           : arch == 9 ? MALI_V9_DRIVER_INFO
                       : MALI_DRIVER_INFO;
 }
@@ -168,14 +172,20 @@ v9_device_name(const struct mali_kbase_gpu_props *p, char *buf, size_t size)
  * Mesa's model table names arch minor 2 "G52" and 4 "G52 r1"; the two differ
  * in tile buffer size (tilebuf_budget). The Mali-G76 measures as product id
  * 0x7211, matching Mesa's PAN_PROD_ID(7, 2, 1), and is accepted at any
- * revision. The other arch 7 parts (G51, G31) are not supported, and
- * physical_device_create skips them.
+ * revision. The Mali-G31 is product major 3 (0x7093 on the Allwinner
+ * H700 and the Rockchip RK3326, Mesa's PAN_PROD_ID(7, 0, 3)), accepted at
+ * any arch minor and revision. The G51 is not supported, and
+ * physical_device_create skips it.
  */
 static bool
 v7_device_name(const struct mali_kbase_gpu_props *p, char *buf, size_t size)
 {
    if ((p->product_id & 0xf00f) == 0x7002) {
       snprintf(buf, size, "Mali-G52");
+      return true;
+   }
+   if ((p->product_id & 0xf00f) == 0x7003) {
+      snprintf(buf, size, "Mali-G31");
       return true;
    }
    if ((p->product_id & 0xff0f) == 0x7201) {
@@ -188,6 +198,13 @@ v7_device_name(const struct mali_kbase_gpu_props *p, char *buf, size_t size)
 bool
 mali_device_name(const struct mali_kbase_gpu_props *p, char *buf, size_t size)
 {
+   /* Midgard: only the T860 has been run (MIDGARD.md). */
+   if (p->arch_major == 5) {
+      if (p->product_id != 0x860)
+         return false;
+      snprintf(buf, size, "Mali-T860");
+      return true;
+   }
    if (p->arch_major == 7)
       return v7_device_name(p, buf, size);
    if (p->arch_major == 9) {
@@ -323,6 +340,8 @@ available_memory(struct mali_physical_device *pdev)
  */
 static const struct vk_device_extension_table mali_device_extensions = {
    .KHR_driver_properties = true,
+   /* vkResetQueryPool from the host (mali_query.c). */
+   .EXT_host_query_reset = true,
    /* Sync-file import and export: the Android loader signals present
     * fences by importing the release fence (swapchain_maintenance1). */
    .KHR_external_fence_fd = true,
@@ -387,6 +406,9 @@ static const struct vk_device_extension_table mali_device_extensions = {
    /* VMA (ARMSX2's allocator) only asks for a memory budget when this is
     * listed. */
    .EXT_memory_budget = true,
+   /* FAIL_ON_PIPELINE_COMPILE_REQUIRED and EARLY_RETURN_ON_FAILURE are
+    * handled (mali_pipeline.c); core in 1.3, which the device is not. */
+   .EXT_pipeline_creation_cache_control = true,
 
    /* Without it ARMSX2 de-indexes every flat-shaded draw on the CPU to
     * fake a last-vertex convention (up to 3x the vertices) instead of
@@ -413,12 +435,45 @@ static const struct vk_device_extension_table mali_device_extensions = {
    .KHR_dynamic_rendering = true,
    .KHR_depth_stencil_resolve = true,
    .KHR_create_renderpass2 = true,
+
+   /* Promoted to Vulkan 1.2 and offered by name to 1.1 applications too.
+    * Framebuffers and render passes are Mesa's common objects, which take
+    * imageless framebuffers (attachments at vkCmdBeginRenderPass) and
+    * separate stencil layouts; the driver looks at image layouts only for
+    * UNDEFINED/PREINITIALIZED (discard), so separate layouts change
+    * nothing. Stencil usage is honoured in format queries and image
+    * creation (mali_formats.c, mali_image.c). std430 uniform buffers are
+    * explicit offsets from SPIR-V, the same as storage buffers. Subgroup
+    * extended types: only basic subgroup operations are offered, none of
+    * which take a value. SPIR-V 1.4 is vtn's (Vulkan 1.2 requires 1.5);
+    * float controls only reports, with no guarantees beyond 1.1's. */
+   .KHR_imageless_framebuffer = true,
+   .KHR_separate_depth_stencil_layouts = true,
+   .KHR_uniform_buffer_standard_layout = true,
+   .KHR_shader_subgroup_extended_types = true,
+   .EXT_separate_stencil_usage = true,
+   .KHR_shader_float_controls = true,
+   .KHR_spirv_1_4 = true,
 };
 
 static struct vk_device_extension_table
 device_extensions_for_arch(uint32_t arch)
 {
    struct vk_device_extension_table ext = mali_device_extensions;
+   /* Midgard offers an extension once its milestone has proven it. */
+   if (arch == 5) {
+      memset(&ext, 0, sizeof(ext));
+      ext.KHR_swapchain = true;
+      /* Mesa's common render pass objects, and what they need at 1.0. */
+      ext.KHR_create_renderpass2 = true;
+      ext.KHR_maintenance2 = true;
+      ext.KHR_multiview = true;
+      ext.EXT_host_query_reset = true;
+      ext.KHR_separate_depth_stencil_layouts = true;
+      /* Flags only (mali_pipeline.c, shared). CTS api.object_management
+       * enables it on every device below 1.3, without checking. */
+      ext.EXT_pipeline_creation_cache_control = true;
+   }
    return ext;
 }
 
@@ -459,6 +514,25 @@ dual_src_blend_for_arch(uint32_t arch)
 static void
 get_features(struct vk_features *f, uint32_t arch)
 {
+   /* Midgard offers a feature once its milestone has proven it; Vulkan 1.0
+    * requires this one. */
+   if (arch == 5) {
+      *f = (struct vk_features) {
+         .robustBufferAccess = true,
+         /* Image layouts only matter for UNDEFINED and PREINITIALIZED here. */
+         .separateDepthStencilLayouts = true,
+         .textureCompressionETC2 = true,
+         .textureCompressionASTC_LDR = true,
+         .multiview = true,
+         .occlusionQueryPrecise = true,
+         .hostQueryReset = true,
+         .pipelineCreationCacheControl = true,
+         /* gl_PointSize is clamped to 1..1024 (mali_shader.c), which the
+          * tiler draws; the limits are the other arches'. */
+         .largePoints = true,
+      };
+      return;
+   }
    *f = (struct vk_features) {
       /* Vulkan 1.0 */
       .robustBufferAccess = true,
@@ -470,8 +544,10 @@ get_features(struct vk_features *f, uint32_t arch)
       .sampleRateShading = true,
       .dualSrcBlend = dual_src_blend_for_arch(arch),
       .logicOp = false,
-      .multiDrawIndirect = false,
-      .drawIndirectFirstInstance = false,
+      /* v7 only: the job manager's indirect draws (mali_jm_indirect_v7.c);
+       * v9 and v11 have none yet. */
+      .multiDrawIndirect = arch == 7,
+      .drawIndirectFirstInstance = arch == 7,
       .depthClamp = true,
       .depthBiasClamp = true,
       /* v7 and v11 (not v9): clip distances are varyings the fragment
@@ -497,7 +573,10 @@ get_features(struct vk_features *f, uint32_t arch)
       .textureCompressionBC = false,
       .occlusionQueryPrecise = true,
       .pipelineStatisticsQuery = false,
-      .vertexPipelineStoresAndAtomics = false,
+      /* v7 has no IDVS: a vertex shader runs in its own compute-style job, so
+       * no speculative invocations reach its stores (panvk gates this for
+       * IDVS). Unreferenced vertices inside an indexed range are shaded. */
+      .vertexPipelineStoresAndAtomics = arch == 7,
       .fragmentStoresAndAtomics = true,
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
@@ -544,6 +623,11 @@ get_features(struct vk_features *f, uint32_t arch)
       /* VK_KHR_push_descriptor */
       .pushDescriptor = true,
 
+      /* VK_EXT_host_query_reset */
+      .hostQueryReset = true,
+      /* VK_EXT_pipeline_creation_cache_control. */
+      .pipelineCreationCacheControl = true,
+
       /* VK_KHR_timeline_semaphore. The binary sync type wrapped by Mesa's
        * vk_sync_timeline (mali_sync.c): each signalled value is a point
        * sync the queue submits like a binary semaphore. ARMSX2 does not use
@@ -560,29 +644,35 @@ get_features(struct vk_features *f, uint32_t arch)
        * whose only rendering path on a 1.1 device is vkCmdBeginRendering
        * and which requires all three names. */
       .dynamicRendering = true,
+
+      /* The features Vulkan 1.2 requires (see the extension table). */
+      .imagelessFramebuffer = true,
+      .separateDepthStencilLayouts = true,
+      .uniformBufferStandardLayout = true,
+      .shaderSubgroupExtendedTypes = true,
+      .subgroupBroadcastDynamicId = true,
    };
 }
 
-/* The sample counts we report. Rendering is single-sampled (mali_fb.c) and
- * vkCmdResolveImage does nothing, so only 1 is offered. That is below the
- * minimum Vulkan requires (1|4 for the framebuffer and sampledImage limits).
- * Back to 1|4 when multisampled rendering and resolve exist. */
-#define MALI_SUPPORTED_SAMPLE_COUNTS VK_SAMPLE_COUNT_1_BIT
-
-/* Sample counts for a format of the given bytes per pixel: 1 and 4
- * samples when bytes x 512 fits the tile buffer, 8 at bytes x 1024, 16 at
- * bytes x 2048, limited to MALI_SUPPORTED_SAMPLE_COUNTS. */
+/*
+ * The sample counts we report. v7 renders with 1 and 4 samples
+ * (mali_fb.c) and resolves (mali_cmd_image.c); v9 and v11 render
+ * single-sampled only, below the minimum Vulkan requires (1|4 for the
+ * framebuffer and sampledImage limits).
+ *
+ * 4 samples fit every format: eight 16-byte targets at 4 samples take
+ * 8 KiB for the smallest tile (4x4), the G31's and G52 r1's whole colour
+ * tile buffer, which the tile size choice may use when it gives up
+ * pipelining (pan_get_max_msaa, panvk_get_sample_counts). 8 and 16 are
+ * not offered yet.
+ */
 static VkSampleCountFlags
-sample_counts(unsigned bytes_per_pixel, unsigned tilebuf_bytes)
+sample_counts(const struct mali_kbase_gpu_props *p, unsigned bytes_per_pixel)
 {
-   VkSampleCountFlags s = VK_SAMPLE_COUNT_1_BIT;
-   if (bytes_per_pixel * 512 <= tilebuf_bytes)
-      s |= VK_SAMPLE_COUNT_4_BIT;
-   if (bytes_per_pixel * 1024 <= tilebuf_bytes)
-      s |= VK_SAMPLE_COUNT_8_BIT;
-   if (bytes_per_pixel * 2048 <= tilebuf_bytes)
-      s |= VK_SAMPLE_COUNT_16_BIT;
-   return s & MALI_SUPPORTED_SAMPLE_COUNTS;
+   (void)bytes_per_pixel;
+   if (p->arch_major == 7 || p->arch_major == 5)
+      return VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+   return VK_SAMPLE_COUNT_1_BIT;
 }
 
 /*
@@ -594,13 +684,14 @@ sample_counts(unsigned bytes_per_pixel, unsigned tilebuf_bytes)
  *
  * v7: Mesa's model table gives the G52 (arch minor 2) 16 KiB of colour
  * tile buffer and the G52 r1 (arch minor 4) 8 KiB. Any arch minor from 4
- * on is taken as the r1, any below as the G52.
+ * on is taken as the r1, any below as the G52. The G31 (product major 3)
+ * has 8 KiB at arch minor 0.
  */
 static unsigned
 tilebuf_budget(const struct mali_kbase_gpu_props *p)
 {
    if (p->arch_major == 7)
-      return p->arch_minor >= 4 ? 8192 : 16384;
+      return p->arch_minor >= 4 || p->product_major == 3 ? 8192 : 16384;
    if (p->arch_major == 9)
       return 16384;
    unsigned variant = p->core_features & 0xff;
@@ -615,7 +706,7 @@ VkSampleCountFlags
 mali_physical_device_sample_counts(const struct mali_physical_device *pdev,
                                    unsigned bytes_per_pixel)
 {
-   return sample_counts(bytes_per_pixel, tilebuf_budget(&pdev->props));
+   return sample_counts(&pdev->props, bytes_per_pixel);
 }
 
 /* For the tile size choice on v7, where the two G52 revisions differ
@@ -665,7 +756,7 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
                struct vk_properties *props)
 {
    const struct mali_kbase_gpu_props *p = &pdev->props;
-   const VkSampleCountFlags samples = sample_counts(4, tilebuf_budget(p));
+   const VkSampleCountFlags samples = sample_counts(p, 4);
 
    /* min(max_workgroup_size, max_barrier_size); 1024 on the device.
     * Fall back to Vulkan's minimum if the kernel did not say. */
@@ -681,7 +772,7 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    const char *const driver_info = driver_info_for_arch(p->arch_major);
 
    *props = (struct vk_properties) {
-      .apiVersion = MALI_API_VERSION,
+      .apiVersion = p->arch_major == 5 ? VK_API_VERSION_1_0 : MALI_API_VERSION,
       .driverVersion = driver_version,
       .vendorID = MALI_VENDOR_ID,
       .deviceID = (uint32_t)p->gpu_id,
@@ -708,7 +799,9 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       .mipmapPrecisionBits = 8,
       .lineSubPixelPrecisionBits = 8,     /* same as panvk on this hardware */
       .maxDrawIndexedIndexValue = UINT32_MAX,
-      .maxDrawIndirectCount = 1,
+      /* v7: one patch job per draw, recorded by the CPU (multiDrawIndirect
+       * asks for at least 2^16 - 1). */
+      .maxDrawIndirectCount = p->arch_major == 7 ? UINT16_MAX : 1,
       .maxSamplerLodBias = 126.0f,
       .maxSamplerAnisotropy = 16.0f,
       .maxViewports = 1,
@@ -735,7 +828,7 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       .framebufferNoAttachmentsSampleCounts = samples,
       .maxColorAttachments = 8,
       .sampledImageColorSampleCounts = samples,
-      .sampledImageIntegerSampleCounts = samples,
+      .sampledImageIntegerSampleCounts = p->arch_major == 5 ? VK_SAMPLE_COUNT_1_BIT : samples,
       .sampledImageDepthSampleCounts = samples,
       .sampledImageStencilSampleCounts = samples,
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
@@ -825,13 +918,19 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
 
       /* VK_KHR_depth_stencil_resolve (advertised with
        * VK_KHR_dynamic_rendering, which depends on it below Vulkan 1.2).
-       * Vulkan requires SAMPLE_ZERO in both sets; the arithmetic modes are
-       * not implemented, since rendering is single-sampled
-       * (MALI_SUPPORTED_SAMPLE_COUNTS). */
-      .supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
-      .supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
-      .independentResolveNone = false,
-      .independentResolve = false,
+       * Vulkan requires SAMPLE_ZERO in both sets. v7 resolves in a shader
+       * (mali_cmd_image.c), which does every mode, depth and stencil
+       * apart; v9 and v11 render single-sampled. */
+      .supportedDepthResolveModes =
+         p->arch_major == 7 ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_AVERAGE_BIT |
+                                 VK_RESOLVE_MODE_MIN_BIT | VK_RESOLVE_MODE_MAX_BIT
+                            : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+      .supportedStencilResolveModes =
+         p->arch_major == 7 ? VK_RESOLVE_MODE_SAMPLE_ZERO_BIT | VK_RESOLVE_MODE_MIN_BIT |
+                                 VK_RESOLVE_MODE_MAX_BIT
+                            : VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+      .independentResolveNone = p->arch_major == 7,
+      .independentResolve = p->arch_major == 7,
 
       /* VK_EXT_provoking_vertex: the hardware bit is per render pass, not
        * per pipeline (panvk reports the same). */
@@ -850,14 +949,23 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
     * table of MALI_V7_MAX_STAGE_IMG_ENTRIES (mali_shader.h), and Vulkan
     * counts uniform texel buffers as sampled images, so that limit is what
     * the storage images leave of the table. Uniform buffers hold at most
-    * 4096 16-byte entries (genxml v7.xml). Warps are 8 lanes
-    * (pan_subgroup_size).
+    * 4096 16-byte entries (genxml v7.xml). Warps are 8 lanes from 7.2
+    * and 4 before it (bifrost_subgroup_size).
     */
+   if (p->arch_major == 5) {
+      /* Midgard reads a texel buffer through the image unit, whose
+       * coordinates and 3D continuation dimensions are 16 bits
+       * (mali_jm_desc_v7.c): Vulkan's minimum, 65536 texels. */
+      props->maxTexelBufferElements = 1u << 16;
+   }
    if (p->arch_major == 11) {
       props->maxClipDistances = MALI_V11_MAX_CLIP_DISTANCES;
       props->maxCombinedClipAndCullDistances = MALI_V11_MAX_CLIP_DISTANCES;
    }
    if (p->arch_major == 7) {
+      props->apiVersion = MALI_API_VERSION_V7;
+      /* Vulkan 1.2: integer colour attachments render single-sampled. */
+      props->framebufferIntegerColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
       props->maxClipDistances = MALI_V7_MAX_CLIP_DISTANCES;
       props->maxCombinedClipAndCullDistances = MALI_V7_MAX_CLIP_DISTANCES;
       props->maxUniformBufferRange = 1u << 16;
@@ -876,7 +984,9 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       props->maxDescriptorSetStorageBuffers = 1u << 12;
       props->maxDescriptorSetSampledImages = UINT16_MAX;
       props->maxDescriptorSetStorageImages = 1u << 8;
-      props->subgroupSize = 8;
+      /* The warp width: 8 lanes from 7.2 (G52, G76), 4 before it (G31 and
+       * G51 at 7.0), as the compiler lowers subgroups for this GPU. */
+      props->subgroupSize = bifrost_subgroup_size(7, pdev->model);
    }
 
    snprintf(props->deviceName, sizeof(props->deviceName), "%s", name);
@@ -937,7 +1047,7 @@ mali_GetPhysicalDeviceMemoryProperties2(VkPhysicalDevice physicalDevice,
       switch (stype) {
       case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: {
          VkPhysicalDeviceMemoryBudgetPropertiesEXT *b = ext;
-         const uint64_t used = p_atomic_read(&pdev->heap_used);
+         const uint64_t used = p_atomic_read(&mali_heap_used);
 
          for (unsigned i = 0; i < VK_MAX_MEMORY_HEAPS; i++) {
             b->heapBudget[i] = 0;
@@ -1022,23 +1132,38 @@ physical_device_create(struct mali_instance *instance, const char *path,
                                pdev->arch >= 10 ? pdev->props.core_features & 0xff : 0,
                                pdev->props.core_count, pdev->props.gpu_features);
    const enum mali_kbase_frontend frontend = kb->frontend;
+   /* A job-manager kbase built without sync files (the RK3326's 4.4 BSP
+    * one) answers STREAM_CREATE with ENOENT: its fences and semaphores
+    * then get no SYNC_FD handle type (mali_sync.c). */
+   bool sync_files = true;
+   if (frontend == MALI_KBASE_FRONTEND_JM) {
+      int sfd;
+      if (mali_kbase_stream_create(kb, "malisx2_probe", &sfd) == MALI_KBASE_SUCCESS)
+         close(sfd);
+      else
+         sync_files = false;
+   }
    mali_kbase_destroy(kb);
 
    /* The arch has to match the frontend the kernel speaks: CSF with v11,
     * the job manager with v7 and v9. */
    const bool arch_ok =
       (pdev->arch == MALI_PAN_ARCH && frontend == MALI_KBASE_FRONTEND_CSF) ||
-      (mali_arch_is_jm(pdev->arch) && frontend == MALI_KBASE_FRONTEND_JM);
+      (mali_arch_is_jm(pdev->arch) && frontend == MALI_KBASE_FRONTEND_JM &&
+       /* Until Midgard can render, an app is better told there is no GPU. */
+       (pdev->arch != 5 || getenv("MALISX2_MIDGARD")));
    char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
    if (!arch_ok || !mali_device_name(&pdev->props, name, sizeof(name))) {
       mesa_logw("malisx2: skipping %s: GPU product 0x%04x (arch %u) is not "
                 "one this driver was built for (arch %u, arch 9, or the "
-                "Mali-G52 or Mali-G76 of arch 7)", path,
+                "Mali-G31, Mali-G52 or Mali-G76 of arch 7)", path,
                 pdev->props.product_id, pdev->props.arch_major, MALI_PAN_ARCH);
       vk_free(&instance->vk.alloc, pdev);
       return VK_ERROR_INCOMPATIBLE_DRIVER;
    }
 
+   /* Midgard: AFBC waits for milestone 6. */
+   pdev->afbc = pdev->arch != 5 && !(pdev->arch == 7 && pdev->props.product_major == 3);
    pdev->timestamp_hz = timestamp_frequency();
    init_memory(pdev);
    /* driverInfo carries the shader cache ID, not the commit; say which build
@@ -1073,12 +1198,23 @@ physical_device_create(struct mali_instance *instance, const char *path,
    vk_physical_device_dispatch_table_from_entrypoints(
       &pdev->vk.dispatch_table, &mali_waist_physical_device_entrypoints, false);
 
-   pdev->vk.supported_sync_types = pdev->arch == 7 ? mali_v7_sync_types()
-                                   : pdev->arch == 9 ? mali_v9_sync_types()
-                                                     : mali_v11_sync_types();
+   if (sync_files)
+      pdev->vk.supported_sync_types = pdev->arch == 5 ? mali_v5_sync_types()
+                                      : pdev->arch == 7 ? mali_v7_sync_types()
+                                      : pdev->arch == 9 ? mali_v9_sync_types()
+                                                        : mali_v11_sync_types();
+   else
+      pdev->vk.supported_sync_types = pdev->arch == 5 ? mali_v5_sync_types_no_sync_file()
+                                      : pdev->arch == 7 ? mali_v7_sync_types_no_sync_file()
+                                      : pdev->arch == 9 ? mali_v9_sync_types_no_sync_file()
+                                                        : mali_v11_sync_types_no_sync_file();
+   if (!sync_files)
+      mesa_logi("malisx2 kbase without sync files (STREAM_CREATE failed): fences and "
+                "semaphores have no SYNC_FD handle type");
 
    /* Compiled shaders are what pipeline caches hold. */
-   pdev->vk.pipeline_cache_import_ops = pdev->arch == 7 ? mali_v7_pipeline_cache_import_ops
+   pdev->vk.pipeline_cache_import_ops = pdev->arch == 5 ? mali_v5_pipeline_cache_import_ops
+                                        : pdev->arch == 7 ? mali_v7_pipeline_cache_import_ops
                                         : pdev->arch == 9 ? mali_v9_pipeline_cache_import_ops
                                                           : mali_v11_pipeline_cache_import_ops;
 

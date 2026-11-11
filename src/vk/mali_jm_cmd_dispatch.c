@@ -33,6 +33,7 @@
 #include "mali_cmd_state.h"
 
 #include "mali_measure.h"
+#include "vk_buffer.h"
 #if PAN_ARCH < 9
 #include "mali_rsd_v7.h"
 #endif
@@ -41,9 +42,13 @@ static void
 dispatch(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
          const struct mali_desc_state *desc, const void *push, uint32_t push_size,
          const uint32_t base[3], const uint32_t groups[3], const uint32_t (*textures)[8],
-         unsigned texture_count, bool xfer)
+         unsigned texture_count, bool xfer, uint64_t indirect)
 {
    if (!cs || !cs->spd[MALI_SPD_MAIN])
+      return;
+   /* An empty compute shader has no code (its RSD would point the job at
+    * address 0, see the v7 draw): nothing to run. */
+   if (!cs->bin_size)
       return;
    if (!groups[0] || !groups[1] || !groups[2])
       return;
@@ -71,18 +76,20 @@ dispatch(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
    uint64_t rsd = cs->spd[MALI_SPD_MAIN];
    if (texture_count) {
       assert(!desc && !cs->desc.used_set_mask && !cs->v7.map_count);
-      struct mali_ptr tex = mali_cmd_alloc(cmd, (uint64_t)texture_count * pan_size(TEXTURE), 64);
+      struct mali_ptr tex = mali_cmd_alloc(cmd, (uint64_t)texture_count * MALI_TEX_TABLE_ENTRY_SIZE, 64);
       struct mali_ptr samp = mali_cmd_alloc(cmd, pan_size(SAMPLER), 64);
       struct mali_ptr state =
          mali_cmd_alloc(cmd, pan_size(RENDERER_STATE), pan_alignment(RENDERER_STATE));
       if (!tex.cpu || !samp.cpu || !state.cpu)
          return;
       for (unsigned i = 0; i < texture_count; i++)
-         memcpy((uint8_t *)tex.cpu + i * pan_size(TEXTURE), textures[i], pan_size(TEXTURE));
+         memcpy((uint8_t *)tex.cpu + i * MALI_TEX_TABLE_ENTRY_SIZE, textures[i], MALI_TEX_TABLE_ENTRY_SIZE);
       pan_cast_and_pack(samp.cpu, SAMPLER, cfg) {
          cfg.seamless_cube_map = false;
          cfg.normalized_coordinates = false;
+#if PAN_ARCH >= 6
          cfg.clamp_integer_array_indices = false;
+#endif
          cfg.minify_nearest = true;
          cfg.magnify_nearest = true;
       }
@@ -97,12 +104,24 @@ dispatch(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
    }
    const uint64_t fau =
       mali_compute_fau(cmd, cs, &tables, push, push_size, base, groups) & BITFIELD64_MASK(56);
-   const uint64_t tsd = mali_compute_tsd(cmd, cs, &tp, groups);
+   /* An indirect dispatch (recorded for one workgroup) sizes its shared
+    * memory for any count. */
+   const uint32_t tsd_groups[3] = {indirect ? 1u << 16 : groups[0], indirect ? 1u << 16 : groups[1],
+                                   indirect ? 1u << 16 : groups[2]};
+   const uint64_t tsd = mali_compute_tsd(cmd, cs, &tp, tsd_groups);
    if (vk_command_buffer_has_error(&cmd->vk) || !tsd || (cs->fau.total_count && !fau))
       return;
+   const struct mali_shader *patch =
+      indirect ? mali_v7_indirect_shader(cmd, MALI_META_V7_DISPATCH_INDIRECT) : NULL;
+   if (indirect && !patch)
+      return;
+#if PAN_ARCH == 5
+   mali_v5_fau_ubo(cs, &tables, fau);
+#else
    /* The RSD's preload.uniform_count is the shader's FAU word count; the
     * block built here has as many words. */
    assert(cs->fau.total_count == DIV_ROUND_UP(cs->info.fau.count, 2));
+#endif
 
    struct mali_jm_chain *c = xfer ? mali_jm_cmd_vtc_transfer(cmd) : mali_jm_cmd_vtc(cmd);
    if (!c)
@@ -124,12 +143,41 @@ dispatch(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
       mali_jm_measure_shader(cmd, mh, key);
    }
 
+   /* An indirect dispatch's patch job (mali_jm_indirect_v7.c) goes in
+    * front: the Compute job depends on it, it on the copy. */
+   struct mali_ptr info = {0};
+   if (patch) {
+      info = mali_cmd_alloc(cmd, sizeof(struct mali_v7_dispatch_indirect_info), 8);
+      if (!info.cpu || !mali_v7_indirect_job(cmd, c, patch, &info.gpu, sizeof(info.gpu), false, copy_dep, &copy_dep)) {
+         if (unlikely(mh))
+            mali_jm_measure_end(cmd, mh, c);
+         return;
+      }
+   }
+
    struct mali_ptr job = mali_jm_cmd_add_job(cmd, c, MALI_JOB_TYPE_COMPUTE,
                                              pan_size(COMPUTE_JOB), false, copy_dep);
    if (!job.cpu) {
       if (unlikely(mh))
          mali_jm_measure_end(cmd, mh, c);
       return;
+   }
+   if (patch) {
+      const uint32_t *l = cs->cs.local_size;
+      const unsigned s1 = util_logbase2_ceil(l[0]);
+      const unsigned s2 = s1 + util_logbase2_ceil(l[1]);
+      const unsigned s3 = s2 + util_logbase2_ceil(l[2]);
+      struct mali_v7_dispatch_indirect_info in = {
+         .cmd = indirect,
+         .job = job.gpu,
+         .local_packed = (l[0] - 1) | ((l[1] - 1) << s1) | ((l[2] - 1) << s2),
+         .shifts = s1 | (s2 << 5) | (s3 << 10),
+      };
+      for (unsigned i = 0; i < 3; i++) {
+         in.fau_groups[i] = mali_v7_fau_sysval_addr(
+            cs, fau, offsetof(struct mali_compute_sysvals, num_work_groups) + 4 * i);
+      }
+      memcpy(info.cpu, &in, sizeof(in));
    }
 
    mali_v7_compute_invocation(pan_section_ptr(job.cpu, COMPUTE_JOB, INVOCATION),
@@ -216,7 +264,7 @@ MALI_PER_ARCH(cmd_dispatch_shader)(struct mali_cmd_buffer *cmd, const struct mal
                                    uint32_t push_size, const uint32_t base[3],
                                    const uint32_t groups[3])
 {
-   dispatch(cmd, cs, desc, push, push_size, base, groups, NULL, 0, true);
+   dispatch(cmd, cs, desc, push, push_size, base, groups, NULL, 0, true, 0);
 }
 
 void
@@ -225,7 +273,7 @@ MALI_PER_ARCH(cmd_dispatch_meta)(struct mali_cmd_buffer *cmd, const struct mali_
                                  const uint32_t (*textures)[8], unsigned texture_count)
 {
    const uint32_t base[3] = {0, 0, 0};
-   dispatch(cmd, cs, NULL, push, push_size, base, groups, textures, texture_count, true);
+   dispatch(cmd, cs, NULL, push, push_size, base, groups, textures, texture_count, true, 0);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -238,5 +286,22 @@ MALI_PER_ARCH(CmdDispatchBase)(VkCommandBuffer commandBuffer, uint32_t baseGroup
    const uint32_t base[3] = {baseGroupX, baseGroupY, baseGroupZ};
    const uint32_t groups[3] = {groupCountX, groupCountY, groupCountZ};
    dispatch(cmd, cmd->compute.shader, &cmd->compute.desc, cmd->push_constants,
-            sizeof(cmd->push_constants), base, groups, NULL, 0, false);
+            sizeof(cmd->push_constants), base, groups, NULL, 0, false, 0);
 }
+
+#if PAN_ARCH < 9
+/* vkCmdDispatchIndirect: recorded for one workgroup, which the patch job
+ * in front of the Compute job replaces with the command's counts. */
+VKAPI_ATTR void VKAPI_CALL
+MALI_PER_ARCH(CmdDispatchIndirect)(VkCommandBuffer commandBuffer, VkBuffer _buffer,
+                                   VkDeviceSize offset)
+{
+   VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(vk_buffer, buffer, _buffer);
+   const uint32_t base[3] = {0, 0, 0};
+   const uint32_t groups[3] = {1, 1, 1};
+   dispatch(cmd, cmd->compute.shader, &cmd->compute.desc, cmd->push_constants,
+            sizeof(cmd->push_constants), base, groups, NULL, 0, false,
+            vk_buffer_address(buffer, offset));
+}
+#endif

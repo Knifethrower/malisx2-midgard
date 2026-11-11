@@ -107,6 +107,11 @@ MALI_PER_ARCH(format_image_features)(const struct mali_physical_device *pdev, Vk
    const enum pipe_format p = vk_format_to_pipe_format(format);
    if (!pipe_format_supported(pdev, p))
       return 0;
+#if PAN_ARCH == 5
+   /* The raw copies only do power-of-two block sizes. */
+   if (!util_is_power_of_two_nonzero(util_format_get_blocksize(p)))
+      return 0;
+#endif
 
    const struct pan_format *f = pan_fmt(p);
    const bool integer = util_format_is_pure_integer(p);
@@ -121,7 +126,10 @@ MALI_PER_ARCH(format_image_features)(const struct mali_physical_device *pdev, Vk
    }
 
    if (f->bind & PAN_BIND_RENDER_TARGET) {
-      feat |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+      /* Midgard writes this one back with its channels swapped at 4x, and Vulkan
+       * doesn't require it as an attachment. */
+      if (!(PAN_ARCH == 5 && p == PIPE_FORMAT_A4R4G4B4_UNORM))
+         feat |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
       /* The blob reports no blending for integer formats (R32_UINT is
        * 0xcc87); Vulkan never blends them. */
       if (!integer)
@@ -161,9 +169,15 @@ MALI_PER_ARCH(format_buffer_features)(const struct mali_physical_device *pdev, V
     * 2214). */
    if ((f->bind & PAN_BIND_VERTEX_BUFFER) && !util_format_is_srgb(p))
       feat |= VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
-   if (f->bind & PAN_BIND_TEXEL_BUFFER)
-      feat |= VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT |
-              VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
+   /* sRGB: never storage. The 3-byte sRGB formats read wrong from a
+    * buffer (CTS texture.texel_buffer.uniform.srgb.r8g8b8_srgb on the
+    * G31), so they are no texel buffer formats at all. */
+   const bool srgb = util_format_is_srgb(p);
+   if ((f->bind & PAN_BIND_TEXEL_BUFFER) && !(srgb && util_format_get_blocksize(p) == 3)) {
+      feat |= VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
+      if (!srgb)
+         feat |= VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
+   }
    if ((f->bind & PAN_BIND_TEXEL_BUFFER) &&
        (p == PIPE_FORMAT_R32_UINT || p == PIPE_FORMAT_R32_SINT))
       feat |= VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;

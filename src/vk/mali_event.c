@@ -9,9 +9,10 @@
  * the word, are in mali_event.h; the vkCmd* that write and wait on events
  * are mali_cmd_event.c.
  *
- * Built once with the command-stream frontend, so these are the v11 table's
- * entries (MALI_PER_ARCH, as in mali_cmd_event.c). The job-manager GPUs
- * (v7, v9) have no events: their entry points stay waist stubs.
+ * Built once and the same on every arch (the device-level mali_ table):
+ * the word is ordinary host-visible memory whichever frontend writes it.
+ * The vkCmd* side is per frontend: mali_cmd_event.c on v11,
+ * mali_jm_event.c on the job manager (v7, v9).
  *
  * The words come from one device-wide pool (dev->event_pool): ARMSX3
  * creates an event for every texture readback and polls it hot, so an
@@ -52,7 +53,7 @@ mali_event_pool_finish(struct mali_device *dev)
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
-MALI_PER_ARCH(CreateEvent)(VkDevice _device, const VkEventCreateInfo *pCreateInfo,
+mali_CreateEvent(VkDevice _device, const VkEventCreateInfo *pCreateInfo,
                  const VkAllocationCallbacks *pAllocator, VkEvent *pEvent)
 {
    VK_FROM_HANDLE(mali_device, dev, _device);
@@ -78,7 +79,7 @@ MALI_PER_ARCH(CreateEvent)(VkDevice _device, const VkEventCreateInfo *pCreateInf
 }
 
 VKAPI_ATTR void VKAPI_CALL
-MALI_PER_ARCH(DestroyEvent)(VkDevice _device, VkEvent _event, const VkAllocationCallbacks *pAllocator)
+mali_DestroyEvent(VkDevice _device, VkEvent _event, const VkAllocationCallbacks *pAllocator)
 {
    VK_FROM_HANDLE(mali_device, dev, _device);
    VK_FROM_HANDLE(mali_event, ev, _event);
@@ -90,7 +91,7 @@ MALI_PER_ARCH(DestroyEvent)(VkDevice _device, VkEvent _event, const VkAllocation
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
-MALI_PER_ARCH(SetEvent)(VkDevice _device, VkEvent _event)
+mali_SetEvent(VkDevice _device, VkEvent _event)
 {
    VK_FROM_HANDLE(mali_event, ev, _event);
    __atomic_store_n(mali_event_word(ev), 1, __ATOMIC_RELEASE);
@@ -98,7 +99,7 @@ MALI_PER_ARCH(SetEvent)(VkDevice _device, VkEvent _event)
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
-MALI_PER_ARCH(ResetEvent)(VkDevice _device, VkEvent _event)
+mali_ResetEvent(VkDevice _device, VkEvent _event)
 {
    VK_FROM_HANDLE(mali_event, ev, _event);
    __atomic_store_n(mali_event_word(ev), 0, __ATOMIC_RELEASE);
@@ -106,7 +107,7 @@ MALI_PER_ARCH(ResetEvent)(VkDevice _device, VkEvent _event)
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
-MALI_PER_ARCH(GetEventStatus)(VkDevice _device, VkEvent _event)
+mali_GetEventStatus(VkDevice _device, VkEvent _event)
 {
    VK_FROM_HANDLE(mali_device, dev, _device);
    VK_FROM_HANDLE(mali_event, ev, _event);

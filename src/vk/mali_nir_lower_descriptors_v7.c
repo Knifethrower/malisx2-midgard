@@ -156,7 +156,7 @@ shader_desc_idx(struct lower_desc_ctx *ctx, uint32_t set, uint32_t binding,
       idx += ctx->others[MALI_V7_DESC_TABLE_UBO].count;
    } else if (map == &ctx->others[MALI_V7_DESC_TABLE_IMG]) {
       /* Images follow the vertex attributes in the attribute table. */
-      idx += ctx->stage == MESA_SHADER_VERTEX ? MALI_MAX_VS_ATTRIBS : 0;
+      idx += ctx->stage == MESA_SHADER_VERTEX ? MALI_VS_IMG_ATTRIB_BASE : 0;
    }
    return idx;
 }
@@ -377,9 +377,15 @@ load_tex_size(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *deref
       return nir_udiv(b, nir_channel(b, stride_size, 1), nir_channel(b, stride_size, 0));
    }
 
+#if PAN_ARCH == 5
+   nir_def *w_h = load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_TEXTURE, 8, 2, 16);
+   nir_def *depth_or_layers = load_resource_deref_desc(
+      b, ctx, deref, MALI_SUBDESC_TEXTURE, dim == GLSL_SAMPLER_DIM_3D ? 12 : 14, 1, 16);
+#else
    nir_def *w_h = load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_TEXTURE, 4, 2, 16);
    nir_def *depth_or_layers = load_resource_deref_desc(
       b, ctx, deref, MALI_SUBDESC_TEXTURE, dim == GLSL_SAMPLER_DIM_3D ? 28 : 24, 1, 16);
+#endif
    nir_def *sz = is_array && dim == GLSL_SAMPLER_DIM_1D
                     ? nir_vec2(b, nir_channel(b, w_h, 0), depth_or_layers)
                     : nir_vec3(b, nir_channel(b, w_h, 0), nir_channel(b, w_h, 1),
@@ -391,15 +397,25 @@ load_tex_size(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *deref
 static nir_def *
 load_tex_levels(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *deref)
 {
+#if PAN_ARCH == 5
+   nir_def *word3 = load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_TEXTURE, 20, 1, 32);
+   return nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, word3, 24), 0xff), 1);
+#else
    nir_def *word2 = load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_TEXTURE, 8, 1, 32);
    return nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, word2, 16), 0x1f), 1);
+#endif
 }
 
 static nir_def *
 load_tex_samples(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *deref)
 {
+#if PAN_ARCH == 5
+   nir_def *word1 = load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_TEXTURE, 12, 1, 32);
+   return nir_iadd_imm(b, nir_iand_imm(b, word1, 0xffff), 1);
+#else
    nir_def *word3 = load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_TEXTURE, 12, 1, 32);
    return nir_ishl(b, nir_imm_int(b, 1), nir_iand_imm(b, nir_ushr_imm(b, word3, 13), 0x7));
+#endif
 }
 
 /* An image's attribute pair (panvk_v7 prepare_attr_buf_descs): the
@@ -474,6 +490,18 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, struct lower_desc_ctx *ctx)
       nir_def_replace(&tex->def, res);
       return true;
    }
+
+#if PAN_ARCH == 5
+   /* The sampler's first four words (v5_lower_query_lod, mali_shader.c). */
+   if (tex->op == nir_texop_sampler_descriptor_amd) {
+      int samp_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+      assert(samp_src_idx >= 0);
+      nir_deref_instr *deref = nir_src_as_deref(tex->src[samp_src_idx].src);
+      nir_def_replace(&tex->def,
+                      load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_SAMPLER, 0, 4, 32));
+      return true;
+   }
+#endif
 
    /* nir_lower_input_attachments leaves the attachment index in
     * texture_index (and a texture_offset for an array of attachments).

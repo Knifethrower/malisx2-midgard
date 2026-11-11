@@ -80,6 +80,29 @@ dyn_buf(const struct mali_desc_state *desc, uint32_t handle, uint64_t *addr, uin
    return true;
 }
 
+#if PAN_ARCH < 9
+/* A regular uniform buffer from its set slot (the descriptor copy's handle):
+ * a Uniform Buffer descriptor at the start of the slot (mali_descriptor_set.c
+ * pack_buffer). The slot is read here, when the draw is recorded: the driver
+ * has no update-after-bind, so it cannot change once the set is bound. It is
+ * uncached memory, but this is one read per buffer of a FAU block. */
+static bool
+set_ubo(const struct mali_desc_state *desc, uint32_t handle, uint64_t *addr, uint64_t *range)
+{
+   const uint32_t set = MALI_COPY_DESC_HANDLE_SET(handle);
+   const uint32_t idx = MALI_COPY_DESC_HANDLE_INDEX(handle);
+   const struct mali_descriptor_set *s = desc && set < MALI_MAX_SETS ? desc->sets[set] : NULL;
+   if (!s || !s->cpu || idx >= s->layout->desc_count)
+      return false;
+   struct mali_uniform_buffer_packed packed;
+   memcpy(&packed, (const uint8_t *)s->cpu + (uint64_t)idx * MALI_DESCRIPTOR_SIZE, sizeof(packed));
+   pan_unpack(&packed, UNIFORM_BUFFER, ubo);
+   *addr = ubo.pointer;
+   *range = (uint64_t)ubo.entries * 16;
+   return true;
+}
+#endif
+
 /* dyn_buf, with 0 and 0 when there is no buffer. */
 static inline void
 dyn_buf_or_none(const struct mali_desc_state *desc, uint32_t handle, uint64_t *addr,
@@ -95,6 +118,8 @@ dyn_buf_or_none(const struct mali_desc_state *desc, uint32_t handle, uint64_t *a
 static unsigned
 table_entry_size(unsigned t)
 {
+   if (t == MALI_V7_DESC_TABLE_TEXTURE)
+      return PAN_ARCH == 5 ? MALI_TEX_TABLE_ENTRY_SIZE : MALI_DESCRIPTOR_SIZE;
    return t == MALI_V7_DESC_TABLE_UBO ? pan_size(UNIFORM_BUFFER) : MALI_DESCRIPTOR_SIZE;
 }
 
@@ -224,7 +249,8 @@ mali_v7_desc_prepare(struct mali_cmd_buffer *cmd, const struct mali_shader *s,
 
    memset(out, 0, sizeof(*out));
    out->shader = s;
-   if (!s->desc.used_set_mask && !v7->map_count && !s->desc.dyn_bufs.count)
+   if (!s->desc.used_set_mask && !v7->map_count && !s->desc.dyn_bufs.count &&
+       !(PAN_ARCH == 5 && s->fau.total_count))
       return true;
 
    /* Every bound set: the copy shader's sources (panvk passes them all). */
@@ -232,11 +258,16 @@ mali_v7_desc_prepare(struct mali_cmd_buffer *cmd, const struct mali_shader *s,
       const struct mali_descriptor_set *set = desc ? desc->sets[i] : NULL;
       out->sets[i] = set ? set->gpu : 0;
       out->set_desc_counts[i] = set ? set->layout->desc_count : 0;
+#if PAN_ARCH == 5
+      out->sets_cpu[i] = set ? set->cpu : NULL;
+#endif
    }
 
    for (unsigned t = 0; t < MALI_V7_DESC_TABLE_COUNT; t++) {
       const uint32_t regular = v7->count[t];
-      const uint32_t count = regular + (t == MALI_V7_DESC_TABLE_UBO ? dyn_ubo_count : 0);
+      /* Midgard: one more uniform buffer, the FAU block. */
+      const uint32_t count = regular + (t == MALI_V7_DESC_TABLE_UBO ?
+                                           dyn_ubo_count + (PAN_ARCH == 5 && s->fau.total_count) : 0);
       const unsigned entry = table_entry_size(t);
       if (!count || (t == MALI_V7_DESC_TABLE_IMG && !img))
          continue;
@@ -249,6 +280,9 @@ mali_v7_desc_prepare(struct mali_cmd_buffer *cmd, const struct mali_shader *s,
       if (!p.cpu)
          return false;
       out->tables[t] = p.gpu;
+#if PAN_ARCH == 5
+      out->tables_cpu[t] = p.cpu;
+#endif
 
       /* The dynamic uniform buffers behind the regular ones. */
       if (t == MALI_V7_DESC_TABLE_UBO && dyn_ubo_count)
@@ -262,6 +296,9 @@ mali_v7_desc_prepare(struct mali_cmd_buffer *cmd, const struct mali_shader *s,
          if (!a.cpu)
             return false;
          out->img_attribs = a.gpu;
+#if PAN_ARCH == 5
+         out->img_attribs_cpu = a.cpu;
+#endif
       }
    }
 
@@ -378,11 +415,23 @@ add_copy_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c, const struct 
    const uint32_t base[3] = {0, 0, 0};
    const uint32_t groups[3] = {count, 1, 1};
    const uint32_t local[3] = {1, 1, 1};
+#if PAN_ARCH == 5
+   /* Midgard reads even the push constants through a uniform buffer table. */
+   struct mali_v7_desc_tables tables;
+   if (!mali_v7_desc_prepare(cmd, copy, NULL, true, &tables))
+      return false;
+   const uint64_t fau =
+      mali_compute_fau(cmd, copy, &tables, push, push_size, base, groups) & BITFIELD64_MASK(56);
+#else
    const uint64_t fau =
       mali_compute_fau(cmd, copy, NULL, push, push_size, base, groups) & BITFIELD64_MASK(56);
+#endif
    const uint64_t tsd = copy_tsd(cmd, copy, groups);
    if (vk_command_buffer_has_error(&cmd->vk) || !tsd || (copy->fau.total_count && !fau))
       return false;
+#if PAN_ARCH == 5
+   mali_v5_fau_ubo(copy, &tables, fau);
+#endif
 
    struct mali_ptr job =
       mali_jm_cmd_add_job(cmd, c, MALI_JOB_TYPE_COMPUTE, pan_size(COMPUTE_JOB), false, dep);
@@ -396,6 +445,9 @@ add_copy_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c, const struct 
       cfg.state = copy->spd[MALI_SPD_MAIN];
       cfg.push_uniforms = fau;
       cfg.thread_storage = tsd;
+#if PAN_ARCH == 5
+      cfg.uniform_buffers = tables.tables[MALI_V7_DESC_TABLE_UBO];
+#endif
    }
    if (index)
       *index = c->index;
@@ -725,14 +777,21 @@ mali_v7_ubo_copy(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c, const str
       return false;
    const uint64_t zero = p.gpu + 2 * n * sizeof(uint64_t);
    uint64_t table[2 * MALI_MAX_UBO_PUSH_FAUS + 1];
-   uint32_t dyn_cached = UINT32_MAX;
+   uint32_t entry_cached = UINT32_MAX;
    uint64_t addr = 0, range = 0;
+   const uint32_t regular = s->v7.count[MALI_V7_DESC_TABLE_UBO];
    for (uint32_t i = 0; i < n; i++) {
       const struct mali_ubo_push_word *w = &s->fau.ubo_push[i];
-      if (w->dyn != dyn_cached) {
-         dyn_cached = w->dyn;
-         if (w->dyn >= s->v7.dyn_ubo_count ||
-             !dyn_buf(desc, s->desc.dyn_bufs.map[w->dyn], &addr, &range) || (addr >> 56))
+      /* The words are in table order: each buffer is looked up once. The
+       * regular entries come first in the shader's copy map. */
+      if (w->dyn != entry_cached) {
+         entry_cached = w->dyn;
+         const bool found =
+            w->dyn < regular ? set_ubo(desc, s->v7.map[w->dyn], &addr, &range)
+            : w->dyn - regular < s->v7.dyn_ubo_count
+               ? dyn_buf(desc, s->desc.dyn_bufs.map[w->dyn - regular], &addr, &range)
+               : false;
+         if (!found || (addr >> 56))
             addr = range = 0;
       }
       for (unsigned h = 0; h < 2; h++) {
@@ -772,6 +831,64 @@ mali_v7_desc_copy(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c,
    assert(t->shader == s);
    if (!s->v7.map_count)
       return true;
+#if PAN_ARCH == 5
+   /* Midgard offers no update-after-bind, so a bound set can't change before
+    * the command buffer has run: its entries are copied as it's recorded. */
+   const uint32_t *map = s->v7.map;
+   for (unsigned tab = 0; tab < MALI_V7_DESC_TABLE_COUNT; tab++) {
+      const unsigned entry = table_entry_size(tab);
+      for (uint32_t i = 0; i < s->v7.count[tab]; i++, map++) {
+         const uint32_t set = MALI_COPY_DESC_HANDLE_SET(*map);
+         const uint32_t idx = MALI_COPY_DESC_HANDLE_INDEX(*map);
+         uint8_t *dst = (uint8_t *)t->tables_cpu[tab] + i * entry;
+         if (tab == MALI_V7_DESC_TABLE_IMG) {
+            /* set_to_table_img_copy, on the CPU. */
+            uint32_t *b = (uint32_t *)dst;
+            uint32_t *a = (uint32_t *)t->img_attribs_cpu + 2 * i;
+            if (!(set < MALI_MAX_SETS && t->sets_cpu[set] && idx < t->set_desc_counts[set])) {
+               memset(b, 0, 2 * pan_size(ATTRIBUTE_BUFFER));
+               a[0] = a[1] = 0;
+               continue;
+            }
+            const uint32_t *src = (const uint32_t *)((const uint8_t *)t->sets_cpu[set] +
+                                                     idx * MALI_DESCRIPTOR_SIZE);
+            const uint32_t buf = 2 * i + attrib_buf_idx_offset;
+            const bool texel_buffer = (src[0] & SLOT_TYPE_MASK) == MALI_ATTRIBUTE_TYPE_1D;
+            a[0] = texel_buffer ? (src[4] & ~SLOT_BUFFER_INDEX_MASK) | buf
+                                : buf | (src[2] & ~BITFIELD_MASK(SLOT_FORMAT_SHIFT));
+            a[1] = texel_buffer ? src[5] : 0;
+            b[0] = src[0];
+            b[1] = src[1];
+            b[2] = src[2] & SLOT_STRIDE_MASK;
+            b[3] = src[3];
+            for (unsigned w = 4; w < 8; w++)
+               b[w] = texel_buffer ? 0 : src[w];
+            if (texel_buffer) {
+               /* Midgard's image unit takes a buffer as a 3D Linear one
+                * with S texels, T = R = 1 (Mesa's gallium driver,
+                * emit_image_bufs at PAN_ARCH <= 5); the 1D type is
+                * Bifrost's and reads zeros (CTS texture.texel_buffer). The
+                * size includes the Attribute's offset (word 1). */
+               b[0] = (src[0] & ~SLOT_TYPE_MASK) | MALI_ATTRIBUTE_TYPE_3D_LINEAR;
+               const uint32_t stride = MAX2(b[2], 1);
+               const uint32_t texels = src[3] > src[5] ? (src[3] - src[5]) / stride : 0;
+               pan_pack((struct mali_attribute_buffer_continuation_3d_packed *)&b[4],
+                        ATTRIBUTE_BUFFER_CONTINUATION_3D, cfg) {
+                  cfg.s_dimension = CLAMP(texels, 1, 1u << 16);
+                  cfg.t_dimension = 1;
+                  cfg.r_dimension = 1;
+               }
+            }
+            continue;
+         }
+         if (set < MALI_MAX_SETS && t->sets_cpu[set] && idx < t->set_desc_counts[set])
+            memcpy(dst, (const uint8_t *)t->sets_cpu[set] + idx * MALI_DESCRIPTOR_SIZE, entry);
+         else
+            memset(dst, 0, entry);
+      }
+   }
+   return true;
+#else
    /* The map is in GPU memory: shader_upload uploads it whatever the size
     * of the code, or fails the shader (mali_shader.c). */
    assert(s->v7.map_mem.gpu_va);
@@ -806,4 +923,5 @@ mali_v7_desc_copy(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c,
    const uint32_t copy_count = info.desc_copy.limits[MALI_V7_DESC_TABLE_COUNT - 1];
    assert(copy_count == s->v7.map_count && copy_count > 0);
    return add_copy_job(cmd, c, copy, &info, sizeof(info), copy_count, 0, index);
+#endif /* PAN_ARCH == 5 */
 }

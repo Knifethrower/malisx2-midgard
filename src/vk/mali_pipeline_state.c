@@ -484,13 +484,24 @@ enum zs_read {
    ZS_READ,
 };
 
+#if PAN_ARCH == 5
+/* Midgard has no early-ZS modes; this file's choice only feeds what it packs. */
+enum mali_pixel_kill {
+   MALI_PIXEL_KILL_FORCE_LATE,
+   MALI_PIXEL_KILL_WEAK_EARLY,
+   MALI_PIXEL_KILL_FORCE_EARLY,
+};
+#endif
+
 struct earlyzs {
    enum mali_pixel_kill update, kill;
 };
 
-/* Arches that take the weak-early kill below. v9 only so far: measured on
- * the Mali-G57, and not on the arches ARMSX2's output was checked on. */
-#define MALI_WEAK_KILL_WITH_LATE_UPDATE (PAN_ARCH == 9)
+/* Arches that take the weak-early kill below: measured on the Mali-G57 (v9)
+ * and the Mali-G31 (v7: in a Horizon scene the cycles the core starves for
+ * quads fell from 5.7 M to 1.6 M a frame, the fragment queue 3%). v11 not
+ * measured. */
+#define MALI_WEAK_KILL_WITH_LATE_UPDATE (PAN_ARCH == 7 || PAN_ARCH == 9)
 
 /*
  * When depth/stencil testing and the pixel kill happen relative to the
@@ -758,7 +769,11 @@ draw_mode(enum mesa_prim prim)
    case MESA_PRIM_TRIANGLE_FAN:
       return MALI_DRAW_MODE_TRIANGLE_FAN;
    default:
+#if PAN_ARCH >= 6
       return MALI_DRAW_MODE_NONE;
+#else
+      return (enum mali_draw_mode)0;
+#endif
    }
 }
 
@@ -809,7 +824,8 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
          /* Lines take their flat-shading vertex from this bit; every other
           * primitive from the Primitive section's First provoking vertex
           * (panvk). */
-         cfg.flat_shading_vertex = reduced == MESA_PRIM_LINES;
+         /* The bit's meaning is inverted on Midgard (panfrost). */
+         cfg.flat_shading_vertex = PAN_ARCH > 5 && reduced == MESA_PRIM_LINES;
          cfg.occlusion_query = MALI_OCCLUSION_MODE_DISABLED;
          cfg.instance_size = 1;
          cfg.instance_primitive_size = 1;
@@ -975,7 +991,9 @@ pack_flags(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
 #endif
       cfg.low_depth_cull = cfg.high_depth_cull =
          vk_rasterization_state_depth_clip_enable(rs);
+#if PAN_ARCH >= 6
       cfg.secondary_shader = vs->info.vs.secondary_enable && fs != NULL;
+#endif
 #if PAN_ARCH >= 9
       cfg.primitive_restart = dyn->ia.primitive_restart_enable;
 #else
@@ -1052,6 +1070,15 @@ pack_rsd(const struct mali_gfx_pack_input *in, const struct mali_gfx_baked *out,
       if (fs) {
          mali_v7_rsd_shader(&fs->info, 0, &cfg);
 
+#if PAN_ARCH == 5
+         cfg.properties.force_early_z = fs->info.fs.can_early_z && !a2c;
+         /* pan_shader_prepare_rsd leaves this to the driver for fragment shaders. */
+         cfg.properties.work_register_count = fs->info.work_reg_count;
+         /* Early-ZS forcing without depth or stencil tests (panfrost). */
+         const bool force_ez = !ds->depth.test_enable && !ds->stencil.test_enable;
+         cfg.properties.shader_reads_tilebuffer = force_ez && fs->info.fs.can_discard;
+         cfg.properties.shader_contains_discard = !force_ez && fs->info.fs.can_discard;
+#else
          const bool roa_color = dyn->rasterization_order_access & VK_IMAGE_ASPECT_COLOR_BIT;
 
          cfg.properties.allow_forward_pixel_to_kill =
@@ -1071,6 +1098,7 @@ pack_rsd(const struct mali_gfx_pack_input *in, const struct mali_gfx_baked *out,
             cfg.properties.pixel_kill_operation = MALI_PIXEL_KILL_FORCE_EARLY;
             cfg.properties.zs_update_operation = MALI_PIXEL_KILL_FORCE_EARLY;
          }
+#endif
          /* Sample shading only (panvk). The draw adds per-sample evaluation
           * for a blend shader under multisampling once it knows which
           * targets got one (mali_jm_cmd_draw_v7.c build_fs_rsd). */
@@ -1078,9 +1106,16 @@ pack_rsd(const struct mali_gfx_pack_input *in, const struct mali_gfx_baked *out,
             fs->info.fs.sample_shading && dyn->ms.rasterization_samples > 1;
       } else {
          cfg.properties.depth_source = MALI_DEPTH_SOURCE_FIXED_FUNCTION;
+#if PAN_ARCH == 5
+         /* panfrost's empty fragment shader. */
+         cfg.shader.shader = 0x1;
+         cfg.properties.work_register_count = 1;
+         cfg.properties.force_early_z = true;
+#else
          cfg.properties.allow_forward_pixel_to_kill = true;
          cfg.properties.allow_forward_pixel_to_be_killed = true;
          cfg.properties.zs_update_operation = MALI_PIXEL_KILL_FORCE_EARLY;
+#endif
       }
 
       cfg.multisample_misc.multisample_enable = msaa;

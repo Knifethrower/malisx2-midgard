@@ -48,6 +48,18 @@
  * blend shader under multisampling (mali_jm_cmd_draw_v7.c). */
 #define MALI_V7_RSD_MULTISAMPLE_MISC_WORD 8
 
+#if PAN_ARCH == 5
+/* Midgard: no preload or message words; Mesa packs what there is. */
+#include "pan_shader.h"
+
+static inline void
+mali_v7_rsd_shader(const struct pan_shader_info *info, uint64_t code,
+                   struct MALI_RENDERER_STATE *rsd)
+{
+   pan_shader_prepare_rsd(info, code, rsd);
+}
+#else
+
 /* pan_blend.c get_register_format: the register file format of a colour
  * type (8-bit types use 16-bit registers). Any other type, such as 0 for
  * a colour output the fragment shader does not write, takes F32. */
@@ -137,8 +149,8 @@ mali_v7_message_preload(struct MALI_MESSAGE_PRELOAD *cfg, const struct bifrost_m
  * pan_shader_prepare_rsd for Bifrost: the shader's own fields. `code` is
  * the GPU address of the machine code (0 in the pipeline bake, which
  * keeps only the state words). The counts are the ones the compile
- * patched (mali_shader.c v7_fixup_info). Vertex shaders are compiled
- * without IDVS, so there is no secondary shader.
+ * patched (mali_shader.c v7_fixup_info). An IDVS vertex shader's varying
+ * half is the secondary shader.
  */
 static inline void
 mali_v7_rsd_shader(const struct pan_shader_info *info, uint64_t code,
@@ -172,10 +184,14 @@ mali_v7_rsd_shader(const struct pan_shader_info *info, uint64_t code,
       rsd->properties.shader_wait_dependency_7 = info->bifrost.wait_7;
       mali_v7_message_preload(&rsd->message_preload_1, &info->bifrost.messages[0]);
       mali_v7_message_preload(&rsd->message_preload_2, &info->bifrost.messages[1]);
-   } else if (info->stage == MESA_SHADER_VERTEX) {
-      /* Compiled without IDVS (mali_shader.c). */
-      assert(!info->vs.secondary_enable);
+   } else if (info->stage == MESA_SHADER_VERTEX && info->vs.secondary_enable) {
+      rsd->secondary_preload.uniform_count = DIV_ROUND_UP(info->fau.count, 2);
+      mali_v7_preload(info->stage, info->vs.secondary_preload, &rsd->secondary_preload);
+      rsd->secondary_shader = code + info->vs.secondary_offset;
+      rsd->properties.secondary_shader_register_allocation =
+         mali_v7_register_allocation(info->vs.secondary_work_reg_count);
    }
 }
+#endif /* PAN_ARCH == 5 */
 
 #endif

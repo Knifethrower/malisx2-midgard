@@ -16,7 +16,9 @@
  * without libraries.
  *
  * Shaders are cached per stage. Keys:
- *   vertex   = BLAKE3("vs", stage, layout, view mask)
+ *   vertex   = BLAKE3("vs", stage, layout, view mask, the generic varyings the
+ *              fragment shader reads, its noperspective mask, whether the
+ *              pipeline can draw points)
  *   fragment = BLAKE3("fs", stage, layout, vertex stage, the state the
  *              fragment lowering reads)
  *   compute  = BLAKE3("cs", stage, layout)
@@ -28,10 +30,9 @@
  * point, specialization, flags, robustness). The fragment shader is
  * compiled against the vertex shader's varying layout, so its key includes
  * the vertex stage. The vertex shader is specialized on which generic
- * varyings the fragment shader reads (strip_unused_outputs), so its key
- * includes that mask; it reads the noperspective mask from a system value, so
- * one compiled vertex shader serves every pipeline whose fragment shader reads
- * the same varyings.
+ * varyings the fragment shader reads (strip_unused_outputs), on that shader's
+ * noperspective mask and on whether the pipeline can draw points (strip_point_size),
+ * so its key includes those.
  */
 
 #ifndef PAN_ARCH
@@ -144,6 +145,9 @@ struct stage {
    struct vk_pipeline_robustness_state rs;
    blake3_hash stage_hash;
    blake3_hash key;
+   /* Vertex stage: the linked fragment shader's noperspective mask. */
+   uint32_t noperspective;
+   bool noperspective_known;
    nir_shader *nir;
    struct mali_shader *shader;
    bool cache_hit;
@@ -359,6 +363,44 @@ strip_unused_outputs(nir_shader *nir, uint64_t keep)
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 }
 
+/* Whether a pipeline with this state can rasterize points, so that a vertex
+ * shader's gl_PointSize counts: a points topology or the points polygon mode,
+ * or either one dynamic. */
+static bool
+state_can_draw_points(const struct vk_graphics_pipeline_state *state)
+{
+   if (BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_IA_PRIMITIVE_TOPOLOGY) ||
+       BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_RS_POLYGON_MODE) || !state->ia || !state->rs)
+      return true;
+   return state->ia->primitive_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
+          state->rs->polygon_mode == VK_POLYGON_MODE_POINT;
+}
+
+/*
+ * gl_PointSize in a pipeline that cannot draw points only costs: wgpu writes
+ * 1.0 in every vertex shader (naga's FORCE_POINT_SIZE), which on Bifrost is an
+ * attribute address, a store and a varying buffer of its own per vertex, and it
+ * keeps the shader from being split for IDVS.
+ */
+static void
+strip_point_size(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_shader_out_variable_safe(var, nir) {
+      if (var->data.location != VARYING_SLOT_PSIZ)
+         continue;
+      var->data.mode = nir_var_shader_temp;
+      exec_node_remove(&var->node);
+      exec_list_push_tail(&nir->variables, &var->node);
+      progress = true;
+   }
+   if (!progress)
+      return;
+   nir_fixup_deref_modes(nir);
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+}
+
 static VkResult
 stage_compile(struct mali_device *dev, struct vk_pipeline_cache *cache,
               VkPipelineCreateFlags2KHR flags, struct stage *st,
@@ -373,6 +415,8 @@ stage_compile(struct mali_device *dev, struct vk_pipeline_cache *cache,
       return result;
    if (st->keep_outputs != ~0ull && st->nir->info.stage == MESA_SHADER_VERTEX)
       strip_unused_outputs(st->nir, st->keep_outputs);
+   if (st->nir->info.stage == MESA_SHADER_VERTEX && state && !state_can_draw_points(state))
+      strip_point_size(st->nir);
 
    const struct mali_shader_compile_info info = {
       .nir = st->nir,
@@ -380,6 +424,8 @@ stage_compile(struct mali_device *dev, struct vk_pipeline_cache *cache,
       .layout = layout,
       .state = state,
       .vs_varying_layout = vs_varying_layout,
+      .noperspective = st->noperspective,
+      .noperspective_known = st->noperspective_known,
    };
    st->nir = NULL; /* consumed */
 
@@ -795,6 +841,8 @@ create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
          goto out;
       const uint64_t reads = fs_input_mask(fs->nir);
       vs->keep_outputs = reads ? reads : ~0ull;   /* found none: keep every output */
+      vs->noperspective = pan_nir_collect_noperspective_varyings_fs(fs->nir);
+      vs->noperspective_known = true;
    } else {
       vs->keep_outputs = 0;
    }
@@ -809,6 +857,10 @@ create_graphics_pipeline(struct mali_device *dev, VkPipelineCache cache_handle,
    hash_layout(&h, layout);
    _mesa_blake3_update(&h, &view_mask, sizeof(view_mask));
    _mesa_blake3_update(&h, &vs->keep_outputs, sizeof(vs->keep_outputs));
+   _mesa_blake3_update(&h, &vs->noperspective, sizeof(vs->noperspective));
+   _mesa_blake3_update(&h, &vs->noperspective_known, sizeof(vs->noperspective_known));
+   const bool can_draw_points = state_can_draw_points(&state);
+   _mesa_blake3_update(&h, &can_draw_points, sizeof(can_draw_points));
    _mesa_blake3_final(&h, vs->key);
 
    if (fs) {

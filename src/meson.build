@@ -86,7 +86,7 @@ mali_entrypoints = custom_target(
     prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
     '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@',
     '--prefix', 'mali', '--prefix', 'mali_waist',
-    '--device-prefix', 'mali_v7', '--device-prefix', 'mali_v9',
+    '--device-prefix', 'mali_v5', '--device-prefix', 'mali_v7', '--device-prefix', 'mali_v9',
     '--device-prefix', 'mali_v11',
     '--beta', with_vulkan_beta.to_string(),
   ],
@@ -122,7 +122,7 @@ mali_shader_cache_id_h = custom_target(
   output : 'mali_shader_cache_id.h',
   command : [prog_python, files('vk/gen_shader_cache_id.py'),
              '--root', meson.project_source_root(),
-             '--arch', '@0@'.format(pan_arch), '--arch', '9', '--arch', '7',
+             '--arch', '@0@'.format(pan_arch), '--arch', '9', '--arch', '7', '--arch', '5',
              '--out-h', '@OUTPUT@'],
   build_always_stale : true,
 )
@@ -174,8 +174,8 @@ malisx2_vk = static_library(
   # Command buffers, the CSF queue, submit and sync.
   files('vk/mali_cmd_buffer.c', 'vk/mali_cmd_dispatch.c', 'vk/mali_cmd_event.c',
         'vk/mali_queue.c', 'vk/mali_sync.c'),
-  # VkEvent (v11): the host side and the object; the vkCmd* commands are
-  # mali_cmd_event.c above.
+  # VkEvent, every arch: the host side and the object; the vkCmd* commands
+  # are mali_cmd_event.c above (v11) and mali_jm_event.c (job manager).
   files('vk/mali_event.c'),
   # Query pools: the pool and its host reads, and the v11 commands.
   files('vk/mali_cmd_query.c', 'vk/mali_query.c'),
@@ -184,7 +184,7 @@ malisx2_vk = static_library(
   files('vk/mali_cmd_draw.c', 'vk/mali_cmd_render.c'),
   # Sync files and the Android window system; mali_android.c only on Android.
   files('vk/mali_sync_file.c', 'vk/mali_wsi.c'),
-  with_platform_android ? files('vk/mali_android.c') : files('vk/mali_wsi_linux.c'),
+  with_platform_android ? files('vk/mali_android.c') : files('vk/mali_wsi_linux.c', 'vk/mali_wsi_fbdev.c'),
   # Timing and command-stream capture (MALISX2_MEASURE).
   files('measurement/config.c', 'measurement/recorder.c', 'measurement/timing.c'),
   mali_entrypoints, mali_waist_stubs, mali_version_h, mali_shader_cache_id_h,
@@ -217,7 +217,8 @@ malisx2_vk_v11 = static_library(
 # mali_jm_cmd_draw_v7.c at 7).
 _vk_jm_files = files(
   'vk/mali_jm_cmd_buffer.c', 'vk/mali_jm_cmd_dispatch.c',
-  'vk/mali_jm_cmd_render.c', 'vk/mali_jm_heap.c', 'vk/mali_jm_query.c',
+  'vk/mali_jm_cmd_render.c', 'vk/mali_jm_event.c', 'vk/mali_jm_heap.c',
+  'vk/mali_jm_query.c',
   'vk/mali_jm_queue.c', 'vk/mali_jm_sync_file.c', 'vk/mali_query.c', 'vk/mali_sync.c',
   'vk/mali_wsi.c',
   # Timing and command-stream capture on the job manager (MALISX2_MEASURE):
@@ -257,7 +258,7 @@ malisx2_vk_v7 = static_library(
   # mali_jm_cmd_draw.c); the descriptor tables and the copy jobs, shared by
   # the v7 draws and dispatches; the Bifrost descriptor lowering.
   files('vk/mali_jm_cmd_draw_v7.c', 'vk/mali_jm_desc_v7.c',
-        'vk/mali_nir_lower_descriptors_v7.c'),
+        'vk/mali_jm_indirect_v7.c', 'vk/mali_nir_lower_descriptors_v7.c'),
   _vk_per_arch_files,
   mali_entrypoints[0],   # the header only; the tables are malisx2_vk's
   include_directories : _vk_inc,
@@ -265,6 +266,34 @@ malisx2_vk_v7 = static_library(
             '-DMALI_VERSION_STRING="@0@"'.format(meson.project_version())],
   dependencies : [_vk_per_arch_deps, idep_pan_format_by_arch['7'],
                   idep_pan_packers_by_arch['7']],
+  gnu_symbol_visibility : 'hidden',
+)
+
+# The job-manager back half at PAN_ARCH 5, for Midgard (mali_v5_*). The same
+# job-chain model as v7; shaders come from Mesa's Midgard compiler. MIDGARD.md.
+malisx2_vk_v5 = static_library(
+  'mali_vk_v5',
+  files('vk/mali_jm_cmd_buffer.c', 'vk/mali_jm_queue.c', 'vk/mali_jm_sync_file.c',
+        'vk/mali_query.c', 'vk/mali_sync.c', 'vk/mali_wsi.c',
+        'measurement/timing_jm.c', 'measurement/recorder_jm.c'),
+  files('vk/mali_format_table.c', 'vk/mali_v5_stubs.c', 'vk/mali_jm_query.c',
+        'vk/mali_jm_event.c'),
+  # Milestone 5: graphics.
+  files('vk/mali_jm_cmd_render.c', 'vk/mali_jm_cmd_draw_v7.c', 'vk/mali_fb.c',
+        'vk/mali_pipeline_state.c', 'vk/mali_cmd_image.c', 'vk/mali_cmd_meta_gfx.c',
+        'vk/mali_image_view.c', 'vk/mali_blend.c'),
+  files(mesa_src / 'panfrost' / 'lib' / 'pan_tiler.c'),
+  # Milestone 4: compute.
+  files('vk/mali_shader.c', 'vk/mali_pipeline.c', 'vk/mali_descriptor_set.c',
+        'vk/mali_sampler.c', 'vk/mali_cmd_copy.c', 'vk/mali_cmd_state.c',
+        'vk/mali_jm_cmd_dispatch.c', 'vk/mali_jm_desc_v7.c',
+        'vk/mali_nir_lower_descriptors_v7.c', 'vk/mali_jm_indirect_v7.c'),
+  mali_entrypoints[0],   # the header only; the tables are malisx2_vk's
+  include_directories : _vk_inc,
+  c_args : [pre_args, malisx2_c_args, '-DPAN_ARCH=5',
+            '-DMALI_VERSION_STRING="@0@"'.format(meson.project_version())],
+  dependencies : [_vk_per_arch_deps, idep_pan_format_by_arch['5'],
+                  idep_pan_packers_by_arch['5']],
   gnu_symbol_visibility : 'hidden',
 )
 
@@ -283,10 +312,12 @@ endforeach
 # For the driver .so and the tests: the front half, the runtime, kbase, the
 # compiler. The waist behaviour is added by the user of the dependency.
 idep_mali_vk = declare_dependency(
-  link_whole : [malisx2_vk, malisx2_vk_v11, malisx2_vk_v9, malisx2_vk_v7],
+  link_whole : [malisx2_vk, malisx2_vk_v11, malisx2_vk_v9, malisx2_vk_v7, malisx2_vk_v5],
   link_with : [malisx2_kbase, libpanfrost_pixel_format_by_arch['11'],
                libpanfrost_pixel_format_by_arch['9'],
-               libpanfrost_pixel_format_by_arch['7']],
+               libpanfrost_pixel_format_by_arch['7'],
+               libpanfrost_pixel_format_by_arch['5'],
+               libpanfrost_pixel_format_by_arch['6']],
   sources : [mali_entrypoints[0]],
   include_directories : [inc_malisx2, include_directories('vk'),
                          include_directories('measurement')],

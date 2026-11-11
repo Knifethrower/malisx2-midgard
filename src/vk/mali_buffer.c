@@ -84,6 +84,21 @@ mali_GetBufferMemoryRequirements2(VkDevice _device,
    buffer_requirements(buf->vk.size, pMemoryRequirements);
 }
 
+/* Vulkan 1.2 core commands for bufferDeviceAddressCaptureReplay, which is
+ * not offered: there is no address to replay. */
+VKAPI_ATTR uint64_t VKAPI_CALL
+mali_GetBufferOpaqueCaptureAddress(VkDevice _device, const VkBufferDeviceAddressInfo *pInfo)
+{
+   return 0;
+}
+
+VKAPI_ATTR uint64_t VKAPI_CALL
+mali_GetDeviceMemoryOpaqueCaptureAddress(VkDevice _device,
+                                         const VkDeviceMemoryOpaqueCaptureAddressInfo *pInfo)
+{
+   return 0;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 mali_BindBufferMemory2(VkDevice _device, uint32_t bindInfoCount,
                        const VkBindBufferMemoryInfo *pBindInfos)

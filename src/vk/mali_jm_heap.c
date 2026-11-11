@@ -14,7 +14,7 @@
  * the GPU:
  *
  *  - Size: the region's size; Base and Bottom: its start;
- *  - Top: the end of the first 2 MiB chunk, not the end of the region. The
+ *  - Top on v9: the end of the first 2 MiB chunk, not the end of the region. The
  *    tiler allocates chunks from both the bottom and the top pointer and
  *    moves either on to a new chunk when its part is used up. A Top at the
  *    region's end would make the first top-side allocation fault at the
@@ -23,6 +23,9 @@
  *    TILER_ALIGN_TOP with a 2 MiB commit and a 2 MiB growth step makes the
  *    kernel place the region so that start + commit is 2 MiB aligned, so
  *    start + 2 MiB is the end of the committed chunk;
+ *  - Top on v7: the end of the region. Bifrost's tiler takes polygon-list
+ *    blocks from Bottom upward only and never moves Top, so Top bounds the
+ *    heap (a 2 MiB Top made heavy batches fail with OUT_OF_MEMORY);
  *  - word 0 on v9: Buffer, Tiler heap, 2 MiB chunks, dynamic partitioning
  *    (the genxml defaults, 0x329); v7's descriptor has no fields there.
  *
@@ -39,6 +42,7 @@
 #include "mali_cmd_state.h"
 
 #include "util/log.h"
+#include "util/u_debug.h"
 #include "vk_log.h"
 
 void
@@ -48,6 +52,21 @@ mali_jm_heap_init(struct mali_jm_device *jd)
    jd->heap.next = 0;
    jd->heap.count = MALI_JM_HEAP_SLOTS;
    jd->heap.win_len = jd->heap.win_hits = jd->heap.win_max = 0;
+   if (debug_get_bool_option("MALISX2_HEAP_STATS", false)) {
+      const struct mali_kbase_alloc_info ai = {
+         .size = MALI_JM_HEAP_STATS_RING * MALI_JM_HEAP_STATS_STRIDE,
+         .flags = MALI_KBASE_FLAGS_DEVICE_UNCACHED,
+         .mem_class = MALI_KBASE_MEM_CLASS_DEVICE_TRANSIENT,
+      };
+      if (mali_kbase_alloc(jd->kb, &ai, &jd->heap.stats_bo) != MALI_KBASE_SUCCESS ||
+          !jd->heap.stats_bo.cpu) {
+         mesa_loge("malisx2: heap stats: no ring");
+         memset(&jd->heap.stats_bo, 0, sizeof(jd->heap.stats_bo));
+      } else {
+         memset(jd->heap.stats_bo.cpu, 0, ai.size);
+         mesa_logi("malisx2: heap stats on (%u descriptors in a ring)", MALI_JM_HEAP_STATS_RING);
+      }
+   }
 }
 
 void
@@ -57,6 +76,8 @@ mali_jm_heap_finish(struct mali_jm_device *jd)
       if (jd->heap.bo[i].size)
          mali_kbase_free(jd->kb, &jd->heap.bo[i]);
    }
+   if (jd->heap.stats_bo.size)
+      mali_kbase_free(jd->kb, &jd->heap.stats_bo);
    simple_mtx_destroy(&jd->heap.lock);
 }
 
@@ -88,6 +109,38 @@ slot_alloc(struct mali_jm_device *jd, struct mali_kbase_bo *bo)
    return true;
 }
 
+/* Reads ring entry i as the GPU left it (its batch ran long ago: the ring
+ * holds 256 batches) and folds it into the maxima. Under h->lock. */
+static void
+stats_note(struct mali_jm_heap *h, uint32_t i)
+{
+   const uint64_t base = h->stats_base[i];
+   if (!base)
+      return;
+   struct mali_tiler_heap_packed packed;
+   memcpy(&packed, (uint8_t *)h->stats_bo.cpu + i * MALI_JM_HEAP_STATS_STRIDE, sizeof(packed));
+   pan_unpack(&packed, TILER_HEAP, cfg);
+   const uint64_t used = cfg.bottom - base;
+#if PAN_ARCH >= 9
+   const uint64_t top0 = base + MALI_JM_HEAP_CHUNK;
+#else
+   const uint64_t top0 = base + MALI_JM_HEAP_SLOT_SIZE;
+#endif
+   const uint64_t top = cfg.top > top0 ? cfg.top - top0 : top0 - cfg.top;
+   h->stats_max_bottom = MAX2(h->stats_max_bottom, used);
+   h->stats_max_top = MAX2(h->stats_max_top, top);
+   h->stats_sum_bottom += used;
+   h->stats_read++;
+   if (++h->stats_takes % MALI_JM_HEAP_STATS_RING == 0) {
+      mesa_logi("malisx2: heap stats: %llu batches read: Bottom at most +%llu KiB (mean +%llu KiB), "
+                "Top moved at most %llu KiB",
+                (unsigned long long)h->stats_read, (unsigned long long)(h->stats_max_bottom >> 10),
+                (unsigned long long)(h->stats_sum_bottom / h->stats_read >> 10),
+                (unsigned long long)(h->stats_max_top >> 10));
+      h->stats_max_bottom = h->stats_max_top = h->stats_sum_bottom = h->stats_read = 0;
+   }
+}
+
 bool
 mali_jm_heap_take(struct mali_cmd_buffer *cmd, struct mali_jm_batch *b)
 {
@@ -107,7 +160,20 @@ mali_jm_heap_take(struct mali_cmd_buffer *cmd, struct mali_jm_batch *b)
       return false;
    }
 
-   struct mali_ptr p = mali_cmd_alloc(cmd, pan_size(TILER_HEAP), 64);
+   struct mali_ptr p = {0};
+   if (h->stats_bo.size) {
+      STATIC_ASSERT(pan_size(TILER_HEAP) <= MALI_JM_HEAP_STATS_STRIDE);
+      simple_mtx_lock(&h->lock);
+      const uint32_t i = h->stats_next;
+      h->stats_next = (i + 1) % MALI_JM_HEAP_STATS_RING;
+      stats_note(h, i);
+      h->stats_base[i] = base;
+      simple_mtx_unlock(&h->lock);
+      p.cpu = (uint8_t *)h->stats_bo.cpu + i * MALI_JM_HEAP_STATS_STRIDE;
+      p.gpu = h->stats_bo.gpu_va + i * MALI_JM_HEAP_STATS_STRIDE;
+   } else {
+      p = mali_cmd_alloc(cmd, pan_size(TILER_HEAP), 64);
+   }
    if (!p.cpu)
       return false;
    struct mali_tiler_heap_packed desc;
@@ -115,7 +181,16 @@ mali_jm_heap_take(struct mali_cmd_buffer *cmd, struct mali_jm_batch *b)
       cfg.size = (uint32_t)size;
       cfg.base = base;
       cfg.bottom = base;
+#if PAN_ARCH >= 9
       cfg.top = base + MIN2(MALI_JM_HEAP_CHUNK, size);
+#else
+      /* v7 allocates polygon lists from Bottom up only (Top never moves:
+       * MALISX2_HEAP_STATS on the G31), so Top is the free space's end, as
+       * Mesa sets it; a Top at the first chunk's end left a batch 2 MiB and
+       * a heavy one ended in OUT_OF_MEMORY (0x60). GROW_ON_GPF commits the
+       * region as Bottom reaches each page. */
+      cfg.top = base + size;
+#endif
    }
    memcpy(p.cpu, &desc, sizeof(desc));
    /* The GPU advances Bottom and Top. */

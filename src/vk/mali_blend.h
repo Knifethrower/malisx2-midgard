@@ -44,6 +44,7 @@ struct mali_blend_shader_key {
    uint8_t logicop_func;         /* enum pipe_logicop */
    uint8_t alpha_to_one;
    struct mali_blend_eq eq;
+   float constants[4];           /* Midgard only: inlined; otherwise all 0 */
 };
 
 /* The key for render target `rt` of a pipeline with baked blend state

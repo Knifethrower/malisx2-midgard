@@ -56,7 +56,7 @@ static const struct vk_instance_extension_table mali_instance_extensions = {
 VKAPI_ATTR VkResult VKAPI_CALL
 mali_EnumerateInstanceVersion(uint32_t *pApiVersion)
 {
-   *pApiVersion = MALI_API_VERSION;
+   *pApiVersion = MALI_API_VERSION_V7;
    return VK_SUCCESS;
 }
 

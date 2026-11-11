@@ -103,11 +103,15 @@ pack_sampler(const struct mali_sampler *sampler, const VkSamplerCreateInfo *info
       cfg.minify_nearest = info->minFilter == VK_FILTER_NEAREST;
       cfg.mipmap_mode = mipmap_mode(info->mipmapMode, aniso);
       cfg.normalized_coordinates = !info->unnormalizedCoordinates;
+#if PAN_ARCH >= 6
       cfg.clamp_integer_array_indices = false;
+#endif
       /* Nearest-only sampling rounds towards zero: with round-to-even the
        * top 2^-9 of each texel would pick the next one (panvk). */
+#if PAN_ARCH >= 6
       if (info->minFilter == VK_FILTER_NEAREST && info->magFilter == VK_FILTER_NEAREST)
          cfg.round_to_nearest_even = false;
+#endif
       cfg.lod_bias = info->mipLodBias;
       cfg.minimum_lod = info->minLod;
       cfg.maximum_lod = info->maxLod;
@@ -124,10 +128,12 @@ pack_sampler(const struct mali_sampler *sampler, const VkSamplerCreateInfo *info
       cfg.border_color_g = border.uint32[1];
       cfg.border_color_b = border.uint32[2];
       cfg.border_color_a = border.uint32[3];
+#if PAN_ARCH >= 6
       if (aniso) {
          cfg.maximum_anisotropy = MIN2((unsigned)info->maxAnisotropy, 16);
          cfg.lod_algorithm = MALI_LOD_ALGORITHM_ANISOTROPIC;
       }
+#endif
 #if PAN_ARCH >= 10
       cfg.reduction_mode = reduction_mode(sampler->vk.reduction_mode);
 #else
@@ -174,6 +180,8 @@ void
 MALI_PER_ARCH(pack_dummy_sampler)(void *out)
 {
    pan_cast_and_pack(out, SAMPLER, cfg) {
+#if PAN_ARCH >= 6
       cfg.clamp_integer_array_indices = false;
+#endif
    }
 }

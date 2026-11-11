@@ -17,7 +17,9 @@
  * PAN_ARCH only after a first include (from mali_cs.h), and a later
  * include then defines MALI_PER_ARCH. */
 #if defined(PAN_ARCH) && !defined(MALI_PER_ARCH)
-#if PAN_ARCH == 7
+#if PAN_ARCH == 5
+#define MALI_PER_ARCH(name) mali_v5_##name
+#elif PAN_ARCH == 7
 #define MALI_PER_ARCH(name) mali_v7_##name
 #elif PAN_ARCH == 9
 #define MALI_PER_ARCH(name) mali_v9_##name
@@ -43,6 +45,7 @@
 #define mali_jm_build_join_all MALI_PER_ARCH(jm_build_join_all)
 #define mali_jm_cmd_add_batch MALI_PER_ARCH(jm_cmd_add_batch)
 #define mali_jm_cmd_add_job MALI_PER_ARCH(jm_cmd_add_job)
+#define mali_jm_cmd_add_job_at MALI_PER_ARCH(jm_cmd_add_job_at)
 #define mali_jm_cmd_barrier MALI_PER_ARCH(jm_cmd_barrier)
 #define mali_jm_cmd_batch MALI_PER_ARCH(jm_cmd_batch)
 #define mali_jm_cmd_batch_close MALI_PER_ARCH(jm_cmd_batch_close)
@@ -77,6 +80,27 @@
 #define mali_jm_wait_locked MALI_PER_ARCH(jm_wait_locked)
 #endif
 
+#if defined(PAN_ARCH) && PAN_ARCH == 5
+/* Bifrost-named job-manager helpers, in arch 5's own copy. */
+#define mali_v7_link_tilers mali_v5_link_tilers
+#define mali_v7_meta_viewport mali_v5_meta_viewport
+#define mali_v7_meta_rect_positions mali_v5_meta_rect_positions
+#define mali_v7_cmd_meta_quads mali_v5_cmd_meta_quads
+#define mali_v7_desc_copy mali_v5_desc_copy
+#define mali_v7_desc_finish mali_v5_desc_finish
+#define mali_v7_desc_prepare mali_v5_desc_prepare
+#define mali_v7_desc_refresh mali_v5_desc_refresh
+#define mali_v7_desc_sysvals mali_v5_desc_sysvals
+#define mali_v7_ubo_copy mali_v5_ubo_copy
+#define mali_nir_lower_descriptors_v7 mali_nir_lower_descriptors_v5
+#define mali_v7_note_buffer_write mali_v5_note_buffer_write
+#define mali_v7_indirect_shader mali_v5_indirect_shader
+#define mali_v7_indirect_job mali_v5_indirect_job
+#define mali_v7_indirect_heap_check mali_v5_indirect_heap_check
+#define mali_v7_indirect_heap mali_v5_indirect_heap
+#define mali_v7_fau_sysval_addr mali_v5_fau_sysval_addr
+#endif
+
 #ifndef MALI_ARCH_H
 #define MALI_ARCH_H
 
@@ -89,6 +113,7 @@
  * once picks one with mali_arch_dispatch.
  */
 #define MALI_PER_ARCH_DECL(ret, name, params)                                  \
+   ret mali_v5_##name params;                                                  \
    ret mali_v7_##name params;                                                  \
    ret mali_v9_##name params;                                                  \
    ret mali_v11_##name params
@@ -96,6 +121,7 @@
 /* The same for a function of the job-manager back half, which is built at
  * PAN_ARCH 7 and 9 only. */
 #define MALI_PER_JM_ARCH_DECL(ret, name, params)                               \
+   ret mali_v5_##name params;                                                  \
    ret mali_v7_##name params;                                                  \
    ret mali_v9_##name params
 
@@ -107,15 +133,15 @@
  * through the device's dispatch table.
  */
 #define mali_arch_dispatch(arch, name, ...)                                    \
-   ((arch) == 7 ? mali_v7_##name(__VA_ARGS__)                                  \
+   ((arch) == 5 ? mali_v5_##name(__VA_ARGS__) : (arch) == 7 ? mali_v7_##name(__VA_ARGS__)                                  \
     : (arch) == 9 ? mali_v9_##name(__VA_ARGS__)                                \
     : mali_v11_##name(__VA_ARGS__))
 
 /* The same for the job-manager back half's own functions (arch 7 or 9). */
 #define mali_jm_arch_dispatch(arch, name, ...)                                 \
-   ((arch) == 7 ? mali_v7_##name(__VA_ARGS__) : mali_v9_##name(__VA_ARGS__))
+   ((arch) == 5 ? mali_v5_##name(__VA_ARGS__) : (arch) == 7 ? mali_v7_##name(__VA_ARGS__) : mali_v9_##name(__VA_ARGS__))
 
 /* Whether a device of this arch runs on the job-manager back half. */
-#define mali_arch_is_jm(arch) ((arch) == 7 || (arch) == 9)
+#define mali_arch_is_jm(arch) ((arch) == 5 || (arch) == 7 || (arch) == 9)
 
 #endif

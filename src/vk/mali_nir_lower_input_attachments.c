@@ -97,6 +97,10 @@ lower_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (!is_input_attachment_load(intr))
       return false;
 
+   /* Midgard has no tile reads here: input attachments are plain images. */
+   if (ctx->arch == 5)
+      return false;
+
    nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
 
    b->cursor = nir_before_instr(&intr->instr);

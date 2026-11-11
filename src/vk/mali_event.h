@@ -4,7 +4,7 @@
  */
 
 /*
- * VkEvent, on the command-stream frontend (v11). An event is one 32-bit
+ * VkEvent. An event is one 32-bit
  * word (in a 16-byte slot) of CPU-uncached device memory, the memory type
  * the application sees as HOST_VISIBLE | HOST_COHERENT. Nonzero means set.
  *
@@ -20,8 +20,8 @@
  *    the waiting command buffer was submitted is not supported: nothing
  *    waits for it.
  *
- * The job-manager GPUs (v7, v9) have no events: their entry points are
- * waist stubs.
+ * The job-manager GPUs (v7, v9) use the same word and host side; their
+ * device writes are Write Value jobs (mali_jm_event.c).
  *
  * VK_EVENT_CREATE_DEVICE_ONLY_BIT needs synchronization2, which the driver
  * does not expose, so the creation flags are not looked at: every event is

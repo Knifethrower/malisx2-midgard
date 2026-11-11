@@ -38,6 +38,7 @@
 #error "mali_image_view.c is built per arch: PAN_ARCH must be set"
 #endif
 
+#include "util/log.h"
 #include "mali_vk.h"
 #include "mali_arch.h"
 #include "mali_image.h"
@@ -234,6 +235,7 @@ emit_surface(const struct view_src *src, unsigned level, unsigned layer, unsigne
    const struct mali_image_slice *s = &pl->slices[level];
    const struct util_format_description *desc = util_format_description(src->format);
 
+#if PAN_ARCH >= 6
    if (mali_image_is_afbc(image)) {
       /* get_afbc_surface_props at PAN_ARCH 7: the layer's first header
        * (4 KiB aligned) with the AFBC surface flags in the pointer's low
@@ -259,6 +261,7 @@ emit_surface(const struct view_src *src, unsigned level, unsigned layer, unsigne
       }
       return;
    }
+#endif
 
    uint64_t addr = image->base + s->offset;
    if (image->vk.image_type == VK_IMAGE_TYPE_3D)
@@ -285,6 +288,24 @@ emit_planes(const struct view_src *src, uint8_t *out)
    const unsigned layers = src->dim == MALI_TEXTURE_DIMENSION_3D ? 1 : src->layers;
    const unsigned samples = MAX2(src->image->vk.samples, 1);
    unsigned n = 0;
+#if PAN_ARCH == 5
+   /* Midgard: cubes outer, then levels, then the six faces and the samples
+    * (pan_emit_iview_texture_payload at PAN_ARCH <= 6; a view has faces or
+    * samples, never both). With levels outside the faces, a cube's mip
+    * levels read the wrong faces (CTS texture.mipmap.cubemap). */
+   const unsigned faces = src->dim == MALI_TEXTURE_DIMENSION_CUBE ? 6 : 1;
+   for (unsigned c = 0; c < layers / faces; c++) {
+      for (unsigned lvl = 0; lvl < src->levels; lvl++) {
+         for (unsigned f = 0; f < faces; f++) {
+            for (unsigned smp = 0; smp < samples; smp++) {
+               emit_surface(src, src->first_level + lvl, src->first_layer + c * faces + f, smp,
+                            out + n * PLANE_DESC_SIZE);
+               n++;
+            }
+         }
+      }
+   }
+#else
    for (unsigned l = 0; l < layers; l++) {
       for (unsigned smp = 0; smp < samples; smp++) {
          for (unsigned lvl = 0; lvl < src->levels; lvl++) {
@@ -294,6 +315,7 @@ emit_planes(const struct view_src *src, uint8_t *out)
          }
       }
    }
+#endif
    return n * PLANE_DESC_SIZE;
 }
 
@@ -453,6 +475,16 @@ pack_texture(const struct view_src *src, const unsigned char swizzle[4],
    for (unsigned i = 0; i < 4; i++)
       sw |= swizzle[i] << (3 * i);
 
+#if PAN_ARCH == 5
+   if (getenv("MALISX2_V5_PASSES"))
+      mesa_loge("v5 texture %s dim %d view %ux%u image %ux%u samples %u levels %u layers %u mod %llx row %u surf %llu planes %llx",
+                util_format_short_name(src->format), src->dim, e.width, e.height, image->vk.extent.width,
+                image->vk.extent.height, image->vk.samples, src->levels, src->layers,
+                (unsigned long long)image->vk.drm_format_mod,
+                image->planes[src->plane].layout.slices[src->first_level].row_stride,
+                (unsigned long long)image->planes[src->plane].layout.slices[src->first_level].surface_stride,
+                (unsigned long long)planes);
+#endif
    pan_cast_and_pack(out, TEXTURE, cfg) {
       cfg.dimension = src->dim;
       cfg.format = GENX(pan_format_from_pipe_format)(src->format)->hw;
@@ -474,6 +506,7 @@ pack_texture(const struct view_src *src, const unsigned char swizzle[4],
 #endif
       cfg.levels = src->levels;
       cfg.array_size = array_size;
+#if PAN_ARCH >= 6
       cfg.surfaces = planes;
       if (storage) {
          cfg.minimum_lod = 0;
@@ -484,6 +517,7 @@ pack_texture(const struct view_src *src, const unsigned char swizzle[4],
          cfg.minimum_lod = MAX2(0.0f, min_lod - src->first_level);
          cfg.maximum_lod = src->levels - 1;
       }
+#endif
    }
 }
 
@@ -636,10 +670,13 @@ MALI_PER_ARCH(image_view_init_descs)(struct mali_device *dev, struct mali_image_
    const unsigned per_view =
       (src.dim == MALI_TEXTURE_DIMENSION_3D ? 1 : src.layers) * src.levels * PLANE_DESC_SIZE;
 #endif
-   const uint64_t size = (want_tex ? per_view : 0) + (want_storage ? per_view : 0);
+   /* Midgard: the Texture descriptor sits right in front of its surfaces. */
+   const uint64_t size = (want_tex ? per_view + (PAN_ARCH == 5 ? pan_size(TEXTURE) : 0) : 0) +
+                         (want_storage ? per_view : 0);
 
    enum mali_kbase_result r =
-      mali_bo_pool_alloc(&dev->desc_pool, size, PLANE_DESC_SIZE, &view->plane_descs);
+      mali_bo_pool_alloc(&dev->desc_pool, size, PAN_ARCH == 5 ? 64 : PLANE_DESC_SIZE,
+                         &view->plane_descs);
    if (r != MALI_KBASE_SUCCESS)
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                        "no memory for %llu bytes of plane descriptors",
@@ -648,8 +685,22 @@ MALI_PER_ARCH(image_view_init_descs)(struct mali_device *dev, struct mali_image_
    uint8_t *cpu = view->plane_descs.cpu;
    uint64_t gpu = view->plane_descs.gpu_va;
    if (want_tex) {
+#if PAN_ARCH == 5
+      /* A set slot holds the descriptor's address, then its first 24 bytes
+       * for size and level queries (mali_nir_lower_descriptors_v7.c). */
+      uint32_t desc[8];
+      emit_planes(&src, cpu + pan_size(TEXTURE));
+      pack_texture(&src, swizzle, 0, view->vk.min_lod, false, desc);
+      memcpy(cpu, desc, pan_size(TEXTURE));
+      view->tex[0] = (uint32_t)gpu;
+      view->tex[1] = (uint32_t)(gpu >> 32);
+      memcpy(&view->tex[2], desc, 24);
+      cpu += pan_size(TEXTURE);
+      gpu += pan_size(TEXTURE);
+#else
       emit_planes(&src, cpu);
       pack_texture(&src, swizzle, gpu, view->vk.min_lod, false, view->tex);
+#endif
       view->has_tex = true;
       cpu += per_view;
       gpu += per_view;
@@ -684,6 +735,16 @@ MALI_PER_ARCH(image_pack_plane_texture)(const struct mali_image *image, unsigned
    static const unsigned char rgba[4] = {
       PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W,
    };
+#if PAN_ARCH == 5
+   /* The caller's block starts with room for the Texture descriptor; `out`
+    * becomes the table entry, the descriptor's address. */
+   emit_planes(&src, (uint8_t *)planes_cpu + pan_size(TEXTURE));
+   pack_texture(&src, rgba, 0, 0.0f, false, planes_cpu);
+   memset(out, 0, 8 * sizeof(uint32_t));
+   out[0] = (uint32_t)planes_gpu;
+   out[1] = (uint32_t)(planes_gpu >> 32);
+#else
    emit_planes(&src, planes_cpu);
    pack_texture(&src, rgba, planes_gpu, 0.0f, false, out);
+#endif
 }

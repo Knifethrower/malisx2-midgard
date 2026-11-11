@@ -15,9 +15,14 @@
  *
  * Descriptor shapes follow panvk (lib/pan_fb.c, pan_desc.c,
  * csf/panvk_vX_cmd_draw.c get_fb_descs); see mali_cmd_render.c for where
- * the blob's choices were taken instead. MSAA and multiview are not used.
+ * the blob's choices were taken instead. Multisampling (v7 only, 4
+ * samples): the tile buffer holds every sample, multisampled targets are
+ * written back Layered (each sample a surface, the image layout's surface
+ * stride apart) and loaded per sample by the frame shaders; resolves are
+ * passes of their own after the pass (mali_cmd_image.c).
  */
 
+#include "mali_memory.h"
 #include "mali_cmd_state.h"
 
 #include "drm-uapi/drm_fourcc.h"
@@ -199,7 +204,9 @@ MALI_PER_ARCH(pack_opaque_blend)(enum pipe_format format, unsigned rt, uint32_t 
    pan_cast_and_pack(out, BLEND, cfg) {
       cfg.round_to_fb_precision = true;
       cfg.srgb = util_format_is_srgb(format);
+#if PAN_ARCH >= 6
       cfg.internal.mode = MALI_BLEND_MODE_OPAQUE;
+#endif
       cfg.equation.rgb.a = MALI_BLEND_OPERAND_A_SRC;
       cfg.equation.rgb.b = MALI_BLEND_OPERAND_B_SRC;
       cfg.equation.rgb.c = MALI_BLEND_OPERAND_C_ZERO;
@@ -207,12 +214,18 @@ MALI_PER_ARCH(pack_opaque_blend)(enum pipe_format format, unsigned rt, uint32_t 
       cfg.equation.alpha.b = MALI_BLEND_OPERAND_B_SRC;
       cfg.equation.alpha.c = MALI_BLEND_OPERAND_C_ZERO;
       cfg.equation.color_mask = 0xf;
+#if PAN_ARCH >= 6
       cfg.internal.fixed_function.num_comps = 4;
       cfg.internal.fixed_function.conversion.memory_format =
          GENX(pan_dithered_format_from_pipe_format)(format, false);
       cfg.internal.fixed_function.rt = rt;
+#endif
    }
 }
+
+#if PAN_ARCH == 5
+#define clean_tile_write_enable clean_pixel_write_enable
+#endif
 
 /* ---------------------------------------------------------------------- */
 /* Begin                                                                   */
@@ -238,16 +251,23 @@ tile_dims(uint32_t pixels, uint32_t *w, uint32_t *h)
  * table). Their colour tile buffers differ (mali_physical_device.c). */
 #define V7_TILEBUF_Z     8192
 
-/* pan_select_fb_tile_size for single-sampled framebuffers: the largest
- * power-of-two tile whose colour and depth fit half the tile buffer (the
- * other half lets the GPU pipeline tiles). */
+/* pan_select_fb_tile_size: the largest power-of-two tile whose colour and
+ * depth, every sample of them, fit half the tile buffer (the other half
+ * lets the GPU pipeline tiles); a tile under 4x4 takes the whole buffer. */
 static void
 select_tile_size(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
 {
    uint32_t rt_budget, z_budget;
-   if (PAN_ARCH == 7) {
+   if (PAN_ARCH == 5) {
+      /* Midgard: Mesa's model table (8 KiB of colour on the T860), half of it
+       * so the GPU can pipeline tiles. Past the buffer, writes are lost. */
+      const struct pan_model *model = mali_device_physical(cmd->dev)->model;
+      rt_budget = model->tilebuffer.color_size / 2;
+      z_budget = model->tilebuffer.z_size / 2;
+   } else if (PAN_ARCH == 7) {
       /* The colour tile buffer is 16 KiB on the G52 and 8 KiB on the G52
-       * r1 (Mesa's model table), the depth tile buffer 8 KiB on both. Half
+       * r1 and the G31 (Mesa's model table), the depth tile buffer 8 KiB on
+       * all three. Half
        * of each, as pan_query_optimal_tib_size does on v7. */
       rt_budget = mali_physical_device_tilebuf_color_bytes(mali_device_physical(cmd->dev)) / 2;
       z_budget = V7_TILEBUF_Z / 2;
@@ -261,19 +281,22 @@ select_tile_size(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
       z_budget = model ? model->tilebuffer.z_size / 2 : 8192;
    }
 
+   const uint32_t samples = MAX2(r->desc.samples, 1);
    uint32_t rt_bytes = 0;
    for (unsigned i = 0; i < r->rt_count; i++) {
       if (r->desc.rt[i].image)
          rt_bytes += tib_bytes(r->desc.rt[i].format);
    }
-   rt_bytes = MAX2(rt_bytes, 1);
+   rt_bytes = MAX2(rt_bytes, 1) * samples;
 
-   uint32_t tile = MIN2(rt_budget >> util_logbase2_ceil(rt_bytes), z_budget >> 2);
+   uint32_t tile = MIN2(rt_budget >> util_logbase2_ceil(rt_bytes),
+                        z_budget >> util_logbase2_ceil(4 * samples));
    if (tile < 16)
       tile *= 2;
    /* The effective tile size limit (pan_max_effective_tile_size): 32x32 on
     * v10/v11, 16x16 on v7 and v9. */
    tile = MIN2(tile, PAN_ARCH >= 10 ? 32 * 32 : 16 * 16);
+   assert(tile >= 16);
    r->tile_size = tile;
    r->cbuf_alloc = ALIGN_POT(rt_bytes * tile, 1024);
 
@@ -281,7 +304,7 @@ select_tile_size(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
    for (unsigned i = 0; i < r->rt_count; i++) {
       r->rt_offset[i] = off;
       if (r->desc.rt[i].image)
-         off += tib_bytes(r->desc.rt[i].format) * tile;
+         off += tib_bytes(r->desc.rt[i].format) * samples * tile;
    }
 }
 
@@ -306,6 +329,18 @@ MALI_PER_ARCH(fb_begin)(struct mali_cmd_buffer *cmd, const struct mali_render_de
    r->active = true;
    r->first_provoking_vertex = true;
    r->desc = *desc;
+   /* The targets decide (an internal pass, an image clear say, sets no
+    * count): the tile buffer holds every sample a Layered writeback
+    * stores. */
+   r->desc.samples = MAX2(desc->samples, 1);
+   for (unsigned i = 0; i < desc->rt_count; i++) {
+      if (desc->rt[i].image)
+         r->desc.samples = MAX2(r->desc.samples, desc->rt[i].image->vk.samples);
+   }
+   if (desc->z.image)
+      r->desc.samples = MAX2(r->desc.samples, desc->z.image->vk.samples);
+   if (desc->s.image)
+      r->desc.samples = MAX2(r->desc.samples, desc->s.image->vk.samples);
    r->rt_count = MAX2(desc->rt_count, 1);
    r->crc_rt = -1;
    cmd->passes++;
@@ -384,6 +419,26 @@ MALI_PER_ARCH(fb_begin)(struct mali_cmd_buffer *cmd, const struct mali_render_de
 
    cmd->gfx.draw.dirty = MALI_GFX_DIRTY_ALL;
    return any_preload;
+}
+
+void
+MALI_PER_ARCH(fb_note_samples)(struct mali_cmd_buffer *cmd, uint32_t samples)
+{
+   struct mali_render_state *r = &cmd->gfx.render;
+   /* Only a pass without attachments takes its draws' samples (Vulkan has
+    * the attachments' and the draws' agree otherwise); the tile size
+    * follows, which nothing has used before the pass ends. */
+   if (!r->active || samples <= r->desc.samples || r->desc.z.image || r->desc.s.image)
+      return;
+   for (unsigned i = 0; i < r->desc.rt_count; i++) {
+      if (r->desc.rt[i].image)
+         return;
+   }
+   r->desc.samples = samples;
+   select_tile_size(cmd, r);
+   /* Tiler Contexts built by an earlier draw carry the sample pattern. */
+   if (r->tiler)
+      MALI_PER_ARCH(cmd_render_tiler_set_provoking_vertex)(cmd);
 }
 
 bool
@@ -513,7 +568,11 @@ static enum mali_block_format
 target_block_format(const struct mali_fb_target *t)
 {
    if (mali_image_is_afbc(t->image))
+#if PAN_ARCH >= 6
       return MALI_BLOCK_FORMAT_AFBC_TILED;
+#else
+      return MALI_BLOCK_FORMAT_AFBC;
+#endif
    return t->image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR ?
              MALI_BLOCK_FORMAT_LINEAR : MALI_BLOCK_FORMAT_TILED_U_INTERLEAVED;
 }
@@ -541,20 +600,37 @@ fbd_size(const struct mali_render_state *r, bool has_zs)
           r->rt_count * pan_size(RENDER_TARGET);
 }
 
-/* A single-sampled sample position table (pan_samples.c: positions in
- * 1/256 pixel, centred; 64 entries of 4 bytes). */
+/* The sample position table of a pass (pan_samples.c: x, y in 1/256 pixel
+ * for 32 samples, then the origin, 64 entries of 4 bytes): the pixel
+ * centre, or the rotated 4x grid, which is Vulkan's standard 4-sample
+ * pattern (0.375, 0.125), (0.875, 0.375), (0.125, 0.625), (0.625, 0.875). */
 static uint64_t
-sample_positions(struct mali_cmd_buffer *cmd)
+sample_positions(struct mali_cmd_buffer *cmd, uint32_t samples)
 {
    struct mali_ptr p = mali_cmd_alloc(cmd, 64 * 4, 64);
    if (!p.cpu)
       return 0;
+   static const uint16_t grid4[8] = {96, 32, 224, 96, 32, 160, 160, 224};
    uint16_t pos[128];
    memset(pos, 0, sizeof(pos));
-   pos[0] = pos[1] = 128;       /* sample 0 */
+   if (samples == 4) {
+      memcpy(pos, grid4, sizeof(grid4));
+   } else {
+      assert(samples == 1);
+      pos[0] = pos[1] = 128;    /* sample 0 */
+   }
    pos[64] = pos[65] = 128;     /* origin */
    memcpy(p.cpu, pos, sizeof(pos));
    return p.gpu;
+}
+
+/* How a target is written back (pan_desc.c mali_sampling_mode): every
+ * sample of a multisampled image, each its own surface; a single-sampled
+ * one as it is. */
+static enum mali_msaa
+target_msaa(const struct mali_fb_target *t)
+{
+   return t->image && t->image->vk.samples > 1 ? MALI_MSAA_LAYERED : MALI_MSAA_SINGLE;
 }
 
 /* Does the depth/stencil frame shader clear inside the render area (so every
@@ -600,6 +676,15 @@ zs_preload_early(const struct mali_render_state *r)
  * that covers a few tiles, and a scene with a few dozen draws of a few
  * thousand vertices that does too; the scissor boxes alone cannot tell those
  * from a scene, the amount of geometry tells them apart better. */
+#if PAN_ARCH == 5
+/* Midgard has no frame shaders; the choices below only say which quads to draw. */
+enum mali_pre_post_frame_shader_mode {
+   MALI_PRE_POST_FRAME_SHADER_MODE_NEVER,
+   MALI_PRE_POST_FRAME_SHADER_MODE_ALWAYS,
+   MALI_PRE_POST_FRAME_SHADER_MODE_INTERSECT,
+   MALI_PRE_POST_FRAME_SHADER_MODE_EARLY_ZS_ALWAYS,
+};
+#endif
 static bool
 build_frame_shaders(struct mali_cmd_buffer *cmd, struct mali_render_state *r,
                     uint64_t *dcds, enum mali_pre_post_frame_shader_mode modes[3])
@@ -637,6 +722,9 @@ build_frame_shaders(struct mali_cmd_buffer *cmd, struct mali_render_state *r,
       color_always |= clears_in_area(t);
    }
    ckey.layered = zkey.layered = layered;
+   /* A multisampled pass's targets are all multisampled (Vulkan): their
+    * preloads run per sample. */
+   ckey.ms_log2 = zkey.ms_log2 = util_logbase2(r->desc.samples);
 
    const struct mali_fb_target *zt = &r->desc.z, *st = &r->desc.s;
 #if PAN_ARCH < 9
@@ -764,6 +852,55 @@ build_frame_shaders(struct mali_cmd_buffer *cmd, struct mali_render_state *r,
    return true;
 }
 
+#if PAN_ARCH == 5
+bool
+mali_v5_fb_needs_preload(const struct mali_render_state *r)
+{
+   if (r->desc.blit || (r->desc.z.image && r->desc.z.preload) ||
+       (r->desc.s.image && r->desc.s.preload))
+      return true;
+   for (unsigned i = 0; i < r->desc.rt_count; i++) {
+      if (r->desc.rt[i].image && r->desc.rt[i].preload)
+         return true;
+   }
+   return false;
+}
+
+/* Loaded attachments and blits on Midgard: full-area quads at the head of the
+ * pass's tiler work, as panfrost's preload. */
+bool
+mali_v5_fb_preload(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
+{
+   uint64_t dcds = 0;
+   enum mali_pre_post_frame_shader_mode modes[3] = {0};
+   if (!mali_v5_fb_needs_preload(r))
+      return true;
+   if (!build_frame_shaders(cmd, r, &dcds, modes))
+      return false;
+   if (!dcds)
+      return true;
+   if (getenv("MALISX2_V5_TRACE"))
+      mesa_loge("v5 preload: dcds %llx modes %d %d %d, box %u,%u..%u,%u rt %u tiler %llx",
+                (unsigned long long)dcds, modes[0], modes[1], modes[2], r->minx, r->miny, r->maxx, r->maxy, r->rt_count,
+                (unsigned long long)r->tiler);
+   const VkRect2D rect = {
+      .offset = {(int32_t)r->minx, (int32_t)r->miny},
+      .extent = {r->maxx - r->minx + 1, r->maxy - r->miny + 1},
+   };
+   /* A Draw triple per layer (meta_fs_dcd); the layer picks the texture. */
+   const uint32_t layers = MAX2(r->desc.layer_count, 1);
+   for (uint32_t l = 0; l < layers; l++) {
+      for (unsigned slot = 0; slot < 3; slot++) {
+         if (modes[slot]) {
+            const uint64_t dcd = dcds + ((uint64_t)l * MALI_FRAME_SHADER_DCDS + slot) * pan_size(DRAW);
+            mali_v7_cmd_meta_quads(cmd, (const void *)(uintptr_t)dcd, &rect, l, 1, false);
+         }
+      }
+   }
+   return !vk_command_buffer_has_error(&cmd->vk);
+}
+#endif
+
 static void
 pack_zs_ext(const struct mali_render_state *r, unsigned layer, uint64_t crc_clear, void *out)
 {
@@ -771,8 +908,8 @@ pack_zs_ext(const struct mali_render_state *r, unsigned layer, uint64_t crc_clea
    struct mali_zs_crc_extension_packed desc, part;
 
    pan_pack(&desc, ZS_CRC_EXTENSION, cfg) {
-      cfg.zs.msaa = MALI_MSAA_SINGLE;
-      cfg.s.msaa = MALI_MSAA_SINGLE;
+      cfg.zs.msaa = target_msaa(zt);
+      cfg.s.msaa = target_msaa(st);
       cfg.zs.clean_tile_write_enable = clean_tile_write(zt);
       cfg.s.clean_tile_write_enable = clean_tile_write(st);
    }
@@ -783,8 +920,10 @@ pack_zs_ext(const struct mali_render_state *r, unsigned layer, uint64_t crc_clea
       pan_pack(&part, ZS_CRC_EXTENSION, cfg) {
          cfg.crc.base = img->crc_header + MALI_CRC_HEADER_SIZE;
          cfg.crc.row_stride = c->row_stride;
+#if PAN_ARCH >= 6
          cfg.crc.render_target = r->crc_rt;
          cfg.crc.clear_color = crc_clear;
+#endif
       }
       pan_merge(&desc, &part, ZS_CRC_EXTENSION);
    }
@@ -870,6 +1009,7 @@ pack_zs_ext(const struct mali_render_state *r, unsigned layer, uint64_t crc_clea
  * compression mode word (the writeback format is the compression format)
  * and no RAW32 stand-in for RAW24.
  */
+#if PAN_ARCH >= 6
 static void
 pack_rt_afbc(const struct mali_render_state *r, const struct mali_fb_target *t, unsigned i,
              unsigned layer, const uint32_t clear[4], void *out)
@@ -885,7 +1025,9 @@ pack_rt_afbc(const struct mali_render_state *r, const struct mali_fb_target *t, 
 
    pan_cast_and_pack(out, AFBC_RGB_RENDER_TARGET, cfg) {
       cfg.internal_buffer_offset = r->rt_offset[i];
-      cfg.dithering_enable = true;
+      /* Midgard dithers 16-bit UNORM targets by a step, which Vulkan has
+       * no dithering for (VK_EXT_legacy_dithering aside). */
+      cfg.dithering_enable = PAN_ARCH != 5;
       cfg.clean_tile_write_enable = clean_tile_write(t);
       cfg.clear.color_0 = clear[0];
       cfg.clear.color_1 = clear[1];
@@ -900,7 +1042,7 @@ pack_rt_afbc(const struct mali_render_state *r, const struct mali_fb_target *t, 
 #endif
       cfg.srgb = util_format_is_srgb(t->format);
       cfg.writeback_block_format = MALI_BLOCK_FORMAT_AFBC_TILED;
-      cfg.writeback_msaa = MALI_MSAA_SINGLE;
+      cfg.writeback_msaa = target_msaa(t);
       cfg.yuv_transform = t->image->vk.drm_format_mod & AFBC_FORMAT_MOD_YTR;
       cfg.wide_block = false;
       cfg.split_block = false;
@@ -916,6 +1058,8 @@ pack_rt_afbc(const struct mali_render_state *r, const struct mali_fb_target *t, 
 #endif
    }
 }
+
+#endif
 
 static void
 pack_rt(const struct mali_render_state *r, unsigned i, unsigned layer, void *out)
@@ -938,18 +1082,28 @@ pack_rt(const struct mali_render_state *r, unsigned i, unsigned layer, void *out
    if (t->load == MALI_ATT_LOAD_CLEAR)
       pack_clear_color(t->format, &r->desc.clear_color[i], clear);
 
+#if PAN_ARCH >= 6
    if (target_is_afbc(t)) {
       pack_rt_afbc(r, t, i, layer, clear, out);
       return;
    }
+#endif
 
    uint64_t base, surf;
    uint32_t row;
    target_mem(t, layer, &base, &row, &surf);
 
+#if PAN_ARCH == 5
+   if (getenv("MALISX2_V5_TRACE"))
+      mesa_loge("v5 rt %u/%u off %u store %d msaa %d samples %u base %llx row %u surf %llu alloc %u tile %u", i,
+                r->rt_count, r->rt_offset[i], t->store, target_msaa(t), t->image->vk.samples,
+                (unsigned long long)base, row, (unsigned long long)surf, r->cbuf_alloc, r->tile_size);
+#endif
    pan_cast_and_pack(out, RGB_RENDER_TARGET, cfg) {
       cfg.internal_buffer_offset = r->rt_offset[i];
-      cfg.dithering_enable = true;
+      /* Midgard dithers 16-bit UNORM targets by a step, which Vulkan has
+       * no dithering for (VK_EXT_legacy_dithering aside). */
+      cfg.dithering_enable = PAN_ARCH != 5;
       cfg.clean_tile_write_enable = clean_tile_write(t);
       cfg.clear.color_0 = clear[0];
       cfg.clear.color_1 = clear[1];
@@ -959,7 +1113,7 @@ pack_rt(const struct mali_render_state *r, unsigned i, unsigned layer, void *out
       cfg.writeback_block_format = target_block_format(t);
       rt_formats(t->format, &cfg.writeback_format, &cfg.internal_format, &cfg.swizzle);
       cfg.srgb = util_format_is_srgb(t->format);
-      cfg.writeback_msaa = MALI_MSAA_SINGLE;
+      cfg.writeback_msaa = target_msaa(t);
       cfg.writeback_buffer.base = base;
       cfg.writeback_buffer.row_stride = row;
       cfg.writeback_buffer.surface_stride = (uint32_t)surf;
@@ -971,6 +1125,7 @@ pack_rt(const struct mali_render_state *r, unsigned i, unsigned layer, void *out
    }
 }
 
+#if PAN_ARCH >= 6
 static enum mali_pre_post_frame_shader_mode
 fix_frame_mode(enum mali_pre_post_frame_shader_mode mode, bool clean_tile)
 {
@@ -1009,7 +1164,7 @@ MALI_PER_ARCH(fb_build)(struct mali_cmd_buffer *cmd, struct mali_render_state *r
     * of ARMSX2's full-target passes. The option restores panvk's rule. */
    const bool always_preload = clean || (crc && mali_crc_options.always_preload);
 
-   uint64_t samples = sample_positions(cmd);
+   uint64_t samples = sample_positions(cmd, r->desc.samples);
    struct mali_ptr p = mali_cmd_alloc(cmd, (uint64_t)size * layers, 64);
    if (!p.cpu || !samples)
       return 0;
@@ -1042,8 +1197,9 @@ MALI_PER_ARCH(fb_build)(struct mali_cmd_buffer *cmd, struct mali_render_state *r
          cfg.bound_min_y = r->miny;
          cfg.bound_max_x = r->maxx;
          cfg.bound_max_y = r->maxy;
-         cfg.sample_count = 1;
-         cfg.sample_pattern = MALI_SAMPLE_PATTERN_SINGLE_SAMPLED;
+         cfg.sample_count = r->desc.samples;
+         cfg.sample_pattern = r->desc.samples == 4 ? MALI_SAMPLE_PATTERN_ROTATED_4X_GRID
+                                                   : MALI_SAMPLE_PATTERN_SINGLE_SAMPLED;
          cfg.tie_break_rule = MALI_TIE_BREAK_RULE_MINUS_180_IN_0_OUT;
          cfg.effective_tile_size = r->tile_size;
 #if PAN_ARCH >= 9
@@ -1095,6 +1251,120 @@ MALI_PER_ARCH(fb_build)(struct mali_cmd_buffer *cmd, struct mali_render_state *r
    *size_out = size;
    return p.gpu | tag.opaque[0];
 }
+#else
+uint64_t
+MALI_PER_ARCH(fb_build)(struct mali_cmd_buffer *cmd, struct mali_render_state *r,
+                        uint32_t *size_out)
+{
+   const struct mali_fb_target *zt = &r->desc.z, *st = &r->desc.s;
+   const bool has_zs = zt->image || st->image;
+   const uint32_t layers = MAX2(r->desc.layer_count, 1);
+   r->crc_rt = -1;
+
+   const struct mali_jm_device *jd = cmd->dev->jm;
+   /* A layer with no draws still names a polygon list, zeroed by hand
+    * (panfrost's batch_get_polygon_list). */
+   struct mali_ptr empty = mali_cmd_alloc(cmd, MALI_MIDGARD_TILER_MINIMUM_HEADER_SIZE + 64, 4096);
+   if (!empty.cpu)
+      return 0;
+   memset(empty.cpu, 0, MALI_MIDGARD_TILER_MINIMUM_HEADER_SIZE + 64);
+
+   /* The layers' lists are built at once, so each gets a slice of the heap. */
+   const uint64_t heap_slice = ROUND_DOWN_TO(MALI_V5_TILER_HEAP_SIZE / layers, 4096);
+
+   for (uint32_t l = 0; l < layers; l++) {
+   const bool has_draws = r->tiler && BITSET_TEST(r->v5_layers_used, l);
+   const uint64_t list = has_draws ? r->tiler + (uint64_t)l * r->v5_list_stride : empty.gpu;
+   uint8_t *fbd = (uint8_t *)r->tsd_cpu + (uint64_t)l * MALI_V5_FBD_STRIDE;
+   if (getenv("MALISX2_FBDEV_DUMP") && l == 0 && r->desc.rt_count && r->desc.rt[0].image &&
+       r->desc.rt[0].format == PIPE_FORMAT_R8G8B8A8_UNORM && r->desc.width > 1000) {
+      extern const void *mali_debug_rt_cpu;
+      extern size_t mali_debug_rt_size;
+      const struct mali_image *dbg = r->desc.rt[0].image;
+      if (dbg->mem && dbg->mem->bo.cpu) {
+         mali_debug_rt_cpu = (const uint8_t *)dbg->mem->bo.cpu + dbg->mem_offset;
+         mali_debug_rt_size = dbg->size;
+      }
+   }
+   if (getenv("MALISX2_V5_PASSES") && l == 0)
+      mesa_loge("v5 pass %ux%u bbox %u,%u..%u,%u rts %u fmt0 %s area %d,%d %ux%u draws %u tile %u samples %u preload0 %d load0 %d",
+                r->desc.width, r->desc.height, r->minx, r->miny, r->maxx, r->maxy, r->rt_count,
+                r->desc.rt_count && r->desc.rt[0].image ? util_format_short_name(r->desc.rt[0].format) : "-",
+                r->desc.area.offset.x, r->desc.area.offset.y, r->desc.area.extent.width, r->desc.area.extent.height,
+                r->draws, r->tile_size, r->desc.samples, r->desc.rt_count ? r->desc.rt[0].preload : -1,
+                r->desc.rt_count ? r->desc.rt[0].load : -1);
+   if (getenv("MALISX2_V5_TRACE"))
+      mesa_loge("v5 layer %u: fbd %llx list %llx used %d stride %u heap %llx slice %llx rt0 %llx", l,
+                (unsigned long long)(r->tsd & ~0x3full) + l * MALI_V5_FBD_STRIDE, (unsigned long long)list, has_draws,
+                r->v5_list_stride, (unsigned long long)jd->heap.bo[0].gpu_va, (unsigned long long)heap_slice,
+                (unsigned long long)(r->desc.rt_count && r->desc.rt[0].image ? r->desc.rt[0].image->base : 0));
+   pan_section_pack(fbd, FRAMEBUFFER, PARAMETERS, cfg) {
+      cfg.width = r->desc.width;
+      cfg.height = r->desc.height;
+      cfg.bound_min_x = r->minx;
+      cfg.bound_min_y = r->miny;
+      cfg.bound_max_x = r->maxx;
+      cfg.bound_max_y = r->maxy;
+      cfg.sample_count = r->desc.samples;
+      cfg.sample_pattern = r->desc.samples == 4 ? MALI_SAMPLE_PATTERN_ROTATED_4X_GRID
+                                                : MALI_SAMPLE_PATTERN_SINGLE_SAMPLED;
+      cfg.tie_break_rule = MALI_TIE_BREAK_RULE_MINUS_180_IN_0_OUT;
+      cfg.effective_tile_size = r->tile_size;
+      cfg.render_target_count = r->rt_count;
+      cfg.color_buffer_allocation = r->cbuf_alloc;
+      if (st->image) {
+         cfg.s_clear = st->load == MALI_ATT_LOAD_CLEAR ? r->desc.clear_stencil : 0;
+         cfg.s_write_enable = st->store;
+      }
+      if (zt->image) {
+         cfg.z_internal_format = z_internal_format(zt->format);
+         cfg.z_clear = zt->load == MALI_ATT_LOAD_CLEAR ? r->desc.clear_depth : 0;
+         cfg.z_write_enable = zt->store;
+      } else {
+         cfg.z_internal_format = MALI_Z_INTERNAL_FORMAT_D24;
+      }
+      cfg.has_zs_crc_extension = has_zs;
+   }
+   pan_section_pack(fbd, FRAMEBUFFER, TILER, cfg) {
+      unsigned header;
+      if (has_draws) {
+         cfg.hierarchy_mask = pan_choose_hierarchy_mask(r->desc.width, r->desc.height,
+                                                        MALI_V5_TILER_VERTEX_COUNT, true);
+         header = pan_tiler_header_size(r->desc.width, r->desc.height, cfg.hierarchy_mask, true);
+         cfg.polygon_list_size =
+            pan_tiler_full_size(r->desc.width, r->desc.height, cfg.hierarchy_mask, true);
+         cfg.heap_start = jd->heap.bo[0].gpu_va + l * heap_slice;
+         cfg.heap_end = cfg.heap_start + heap_slice;
+      } else {
+         cfg.hierarchy_mask = MALI_MIDGARD_TILER_DISABLED;
+         header = MALI_MIDGARD_TILER_MINIMUM_HEADER_SIZE;
+         cfg.polygon_list_size = header;
+         cfg.heap_start = list;
+         cfg.heap_end = list;
+      }
+      cfg.polygon_list = list;
+      cfg.polygon_list_body = list + header;
+   }
+   pan_section_pack(fbd, FRAMEBUFFER, TILER_WEIGHTS, cfg);
+
+   uint8_t *next = fbd + pan_size(FRAMEBUFFER);
+   if (has_zs) {
+      pack_zs_ext(r, l, 0, next);
+      next += pan_size(ZS_CRC_EXTENSION);
+   }
+   for (unsigned i = 0; i < r->rt_count; i++)
+      pack_rt(r, i, l, next + i * pan_size(RENDER_TARGET));
+   }
+
+   struct mali_framebuffer_pointer_packed tag;
+   pan_pack(&tag, FRAMEBUFFER_POINTER, cfg) {
+      cfg.zs_crc_extension_present = has_zs;
+      cfg.render_target_count = r->rt_count;
+   }
+   *size_out = MALI_V5_FBD_STRIDE;
+   return (r->tsd & ~0x3full) | tag.opaque[0];
+}
+#endif /* PAN_ARCH >= 6 */
 
 void
 MALI_PER_ARCH(fb_fill_tsd)(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
@@ -1115,6 +1385,12 @@ MALI_PER_ARCH(fb_fill_tsd)(struct mali_cmd_buffer *cmd, struct mali_render_state
       }
       cfg.wls_instances = MALI_LOCAL_STORAGE_NO_WORKGROUP_MEM;
    }
+#if PAN_ARCH == 5
+   /* The head of every layer's framebuffer descriptor. */
+   for (uint32_t l = 1; l < MAX2(r->desc.layer_count, 1); l++)
+      memcpy((uint8_t *)r->tsd_cpu + (uint64_t)l * MALI_V5_FBD_STRIDE, r->tsd_cpu,
+             pan_size(LOCAL_STORAGE));
+#endif
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1135,6 +1411,33 @@ att_store(const VkRenderingAttachmentInfo *att)
 {
    return att->storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE &&
           att->storeOp != VK_ATTACHMENT_STORE_OP_NONE;
+}
+
+/* The resolve of an attachment (v7; nothing on v9 and v11, which render
+ * single-sampled). plane: the aspect's plane of the resolve image; -1 for
+ * colour, whose view format is used. The multisampled target is stored,
+ * whatever its store op, for the resolve pass to read. */
+static void
+set_resolve(struct mali_fb_resolve *res, struct mali_fb_target *t,
+            const VkRenderingAttachmentInfo *att, VkImageAspectFlagBits aspect)
+{
+   if (PAN_ARCH >= 9 || !att->resolveImageView || att->resolveMode == VK_RESOLVE_MODE_NONE ||
+       !t->image || t->image->vk.samples <= 1)
+      return;
+   VK_FROM_HANDLE(mali_image_view, view, att->resolveImageView);
+   const struct mali_image *img = container_of(view->vk.image, struct mali_image, vk);
+   res->image = img;
+   res->level = view->vk.base_mip_level;
+   res->layer = view->vk.base_array_layer;
+   res->mode = att->resolveMode;
+   if (aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+      res->plane = 0;
+      res->format = vk_format_to_pipe_format(view->vk.view_format);
+   } else {
+      res->plane = mali_image_aspect_plane(img, aspect);
+      res->format = img->planes[res->plane].format;
+   }
+   t->store = true;
 }
 
 static void
@@ -1158,15 +1461,20 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
    struct mali_render_desc d = {
       .area = info->renderArea,
       .layer_count = info->viewMask ? util_last_bit(info->viewMask) : info->layerCount,
+      .view_mask = info->viewMask,
       .rt_count = info->colorAttachmentCount,
    };
    uint32_t w = UINT32_MAX, h = UINT32_MAX;
+   uint32_t samples = 1;
    bool bound = false;
 
    if (info->flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT))
       vk_logw(VK_LOG_OBJS(cmd), "malisx2: suspended/resumed rendering is not supported");
+#if PAN_ARCH >= 9
+   /* v5 and v7 draw once per view (mali_jm_cmd_draw_v7.c). */
    if (info->viewMask)
       vk_logw(VK_LOG_OBJS(cmd), "malisx2: multiview rendering is not supported");
+#endif
 
    assert(info->colorAttachmentCount <= MALI_MAX_RTS);
    for (uint32_t i = 0; i < info->colorAttachmentCount; i++) {
@@ -1174,9 +1482,13 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
       VK_FROM_HANDLE(mali_image_view, view, att->imageView);
       if (!view)
          continue;
+#if PAN_ARCH >= 9
       if (view->vk.image->samples > 1)
          vk_logw(VK_LOG_OBJS(cmd), "malisx2: multisampled attachments are not supported");
+#endif
+      samples = MAX2(samples, view->vk.image->samples);
       set_target(&d.rt[i], view, 0, vk_format_to_pipe_format(view->vk.view_format), att);
+      set_resolve(&d.rt_resolve[i], &d.rt[i], att, VK_IMAGE_ASPECT_COLOR_BIT);
       d.clear_color[i] = att->clearValue.color;
       w = MIN2(w, view->vk.extent.width);
       h = MIN2(h, view->vk.extent.height);
@@ -1188,9 +1500,11 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
    if (za && za->imageView) {
       VK_FROM_HANDLE(mali_image_view, view, za->imageView);
       const struct mali_image *img = container_of(view->vk.image, struct mali_image, vk);
+      samples = MAX2(samples, img->vk.samples);
       if (vk_format_has_depth(img->vk.format)) {
          unsigned plane = mali_image_aspect_plane(img, VK_IMAGE_ASPECT_DEPTH_BIT);
          set_target(&d.z, view, plane, img->planes[plane].format, za);
+         set_resolve(&d.z_resolve, &d.z, za, VK_IMAGE_ASPECT_DEPTH_BIT);
          d.clear_depth = za->clearValue.depthStencil.depth;
       }
       w = MIN2(w, view->vk.extent.width);
@@ -1202,9 +1516,11 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
       const struct mali_image *img = container_of(view->vk.image, struct mali_image, vk);
       /* A depth-only view of a depth/stencil image still names the
        * image's stencil plane (ARMSX2 attaches D32S8 through one). */
+      samples = MAX2(samples, img->vk.samples);
       if (vk_format_has_stencil(img->vk.format)) {
          unsigned plane = mali_image_aspect_plane(img, VK_IMAGE_ASPECT_STENCIL_BIT);
          set_target(&d.s, view, plane, img->planes[plane].format, sa);
+         set_resolve(&d.s_resolve, &d.s, sa, VK_IMAGE_ASPECT_STENCIL_BIT);
          d.clear_stencil = sa->clearValue.depthStencil.stencil;
       }
       w = MIN2(w, view->vk.extent.width);
@@ -1223,13 +1539,30 @@ MALI_PER_ARCH(CmdBeginRendering)(VkCommandBuffer commandBuffer, const VkRenderin
    d.width = MAX2(d.width, 1);
    d.height = MAX2(d.height, 1);
    d.layer_count = MAX2(d.layer_count, 1);
+   d.samples = PAN_ARCH < 9 ? samples : 1;
 
    MALI_PER_ARCH(cmd_render_begin)(cmd, &d);
+}
+
+static bool
+has_resolves(const struct mali_render_desc *d)
+{
+   bool any = d->z_resolve.image || d->s_resolve.image;
+   for (unsigned i = 0; i < d->rt_count; i++)
+      any |= d->rt_resolve[i].image != NULL;
+   return any;
 }
 
 VKAPI_ATTR void VKAPI_CALL
 MALI_PER_ARCH(CmdEndRendering)(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
+   const struct mali_render_state *r = &cmd->gfx.render;
+   const bool resolve = r->active && has_resolves(&r->desc);
+   struct mali_render_desc d;
+   if (resolve)
+      d = r->desc;
    MALI_PER_ARCH(cmd_render_end)(cmd);
+   if (resolve && !vk_command_buffer_has_error(&cmd->vk))
+      MALI_PER_ARCH(cmd_resolve_attachments)(cmd, &d);
 }

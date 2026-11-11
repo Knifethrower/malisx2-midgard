@@ -170,6 +170,18 @@ struct mali_fb_target {
    bool always_write;
 };
 
+/* Where a multisampled attachment of a pass is resolved to at its end
+ * (VkRenderingAttachmentInfo's resolve image view and mode; image NULL:
+ * none). */
+struct mali_fb_resolve {
+   const struct mali_image *image;
+   unsigned plane;
+   unsigned level;
+   unsigned layer;
+   enum pipe_format format;
+   VkResolveModeFlagBits mode;
+};
+
 struct mali_meta_fs_key;
 struct mali_meta_fs_push;
 
@@ -189,6 +201,7 @@ struct mali_render_desc {
    uint32_t width, height;          /* framebuffer size */
    VkRect2D area;                   /* render area */
    uint32_t layer_count;
+   uint32_t view_mask;              /* multiview: the views (layers) drawn, 0 without */
    uint32_t rt_count;               /* colour attachments (0..8) */
    struct mali_fb_target rt[8];
    VkClearColorValue clear_color[8];
@@ -196,6 +209,12 @@ struct mali_render_desc {
    float clear_depth;
    uint8_t clear_stencil;
    const struct mali_render_blit *blit;
+   /* Samples per pixel of the attachments (1: single-sampled; v7 only
+    * renders with 4 too). A pass without attachments takes its draws'
+    * rasterization samples (mali_fb_note_samples). */
+   uint32_t samples;
+   /* Resolves at the end of the pass (v7, mali_fb.c CmdEndRendering). */
+   struct mali_fb_resolve rt_resolve[8], z_resolve, s_resolve;
 };
 
 /*
@@ -256,6 +275,10 @@ struct mali_render_state {
    uint64_t tiler;                  /* Tiler Contexts, 0 if nothing tiled */
    void *tiler_cpu;
    uint32_t td_count;
+   /* Midgard: distance between the layers' polygon lists, and the layers
+    * something was tiled into (the others get a disabled tiler). */
+   uint32_t v5_list_stride;
+   BITSET_DECLARE(v5_layers_used, 256);
    uint64_t tsd;                    /* the pass's Local Storage descriptor */
    void *tsd_cpu;
    uint32_t tls_size;               /* largest per-thread TLS of the pass */
@@ -307,6 +330,7 @@ struct mali_gfx_draw_state {
    /* The last values the FAU blocks were built with. */
    int32_t first_vertex;
    uint32_t base_instance;
+   uint32_t view_index;      /* v7 multiview: the view being drawn */
    uint64_t blend_descs[8];         /* fs.blend_descs, from the last blend build */
    uint32_t blend_shader_mask;      /* targets blended by a shader, last blend build */
 
@@ -399,6 +423,16 @@ MALI_PER_ARCH_DECL(bool, fb_begin,
 /* Whether the pass needs fragment work: it tiled something, or a stored
  * target is cleared or always written. */
 MALI_PER_ARCH_DECL(bool, fb_pass_has_work, (const struct mali_render_state *r));
+
+/* A draw of the pass rasterizes with `samples`: a pass without
+ * attachments takes the most any of its draws uses (v7). */
+MALI_PER_ARCH_DECL(void, fb_note_samples, (struct mali_cmd_buffer *cmd, uint32_t samples));
+
+/* The resolves of a pass that has ended (desc: its description, with
+ * rt_resolve / z_resolve / s_resolve), each an internal pass (v7,
+ * mali_cmd_image.c). */
+MALI_PER_ARCH_DECL(void, cmd_resolve_attachments,
+                   (struct mali_cmd_buffer *cmd, const struct mali_render_desc *desc));
 
 /*
  * The pass's framebuffer descriptors, one per layer, each followed by its
@@ -531,6 +565,13 @@ enum mali_meta_fs_op {
                                 * copy_src_tex, else a raw surface in memory);
                                 * outside, texture copy_src_tex ? 1 : 0 (the
                                 * target itself). Render target 0 only. */
+   MALI_META_FS_RESOLVE,       /* v7: inside the area, texture 0 (multisampled,
+                                * 1 << ms_log2 samples) resolved at the
+                                * fragment's position: colour averaged (float)
+                                * or sample 0 (integer); depth and stencil by
+                                * z_mode / s_mode. Outside, fetch texture 1
+                                * (the target itself). Two textures per
+                                * target, as BLIT. */
 };
 
 enum mali_meta_fs_type {
@@ -549,7 +590,18 @@ struct mali_meta_fs_key {
    /* COPY on v7 (enum mali_meta_copy_fmt, RAW on v9 and v11): the format
     * an AFBC target is written in (dst) or an AFBC source read in (src). */
    uint8_t copy_dst_fmt, copy_src_fmt;
-   uint8_t pad[1];
+   /* v7 multisampling: log2 of the samples of the textures LOAD,
+    * CLEAR_IN_AREA and RESOLVE read (0: single-sampled). LOAD and
+    * CLEAR_IN_AREA with samples run per sample, at the sample's own texel. */
+   uint8_t ms_log2;
+   /* RESOLVE of depth and stencil: the VkResolveModeFlagBits. */
+   uint8_t z_mode, s_mode;
+   uint8_t pad[3];
+#if PAN_ARCH == 5
+   /* Midgard packs some formats' outputs in the shader: the targets' formats
+    * (enum pipe_format). Filled by meta_fs_get. */
+   uint16_t v5_rt_format[8];
+#endif
 };
 
 /*

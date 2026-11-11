@@ -215,7 +215,15 @@ transfer_pass(struct mali_cmd_buffer *cmd, const struct mali_render_desc *d)
    MALI_PER_ARCH(cmd_render_begin)(cmd, d);
    MALI_PER_ARCH(cmd_render_end)(cmd);
 #if PAN_ARCH < 10
+   /* Midgard too: its quad's Tiler job stays in the same batch, ahead of the
+    * fragment job, and a later transfer barrier must still wait for the
+    * fragment job (copies after several resolves raced them). */
    mali_jm_cmd_mark_frag_transfer(cmd);
+#endif
+#if PAN_ARCH == 5
+   /* The next region's quad reads this pass's writes back as a texture; the
+    * kernel cleans and invalidates the caches between batches. */
+   mali_jm_cmd_batch_close(cmd);
 #endif
 }
 
@@ -547,7 +555,21 @@ MALI_PER_ARCH(CmdCopyImage2)(VkCommandBuffer commandBuffer, const VkCopyImageInf
          const uint32_t h = DIV_ROUND_UP(r->extent.height, s.block_h);
          const unsigned splane = aspect_plane(src, aspect);
          const unsigned dplane = aspect_plane(dst, daspect);
-         if (mali_image_is_afbc(dst) || copy_on_fragment(cmd, src, dst, aspect, &s)) {
+         if (src->vk.samples > 1) {
+            /* Multisampled images (never AFBC, equal sample counts): each
+             * sample is a surface of its layer, the slice's surface stride
+             * apart (mali_image_layout.c); one raw copy per sample. */
+            const uint64_t ss =
+               src->planes[splane].layout.slices[r->srcSubresource.mipLevel].surface_stride;
+            const uint64_t ds =
+               dst->planes[dplane].layout.slices[r->dstSubresource.mipLevel].surface_stride;
+            for (unsigned smp = 0; smp < src->vk.samples; smp++) {
+               struct copy_surface s2 = s, d2 = d;
+               s2.base += smp * ss;
+               d2.base += smp * ds;
+               dispatch_copy(cmd, &s2, sx, sy, &d2, dx, dy, w, h, layers);
+            }
+         } else if (mali_image_is_afbc(dst) || copy_on_fragment(cmd, src, dst, aspect, &s)) {
             const struct copy_src cs = {
                .img = mali_image_is_afbc(src) ? src : NULL,
                .plane = splane,
@@ -915,7 +937,9 @@ blit_layers_v7(struct mali_cmd_buffer *cmd, const struct mali_image *src,
       cfg.normalized_coordinates = true;
       cfg.minify_nearest = nearest;
       cfg.magnify_nearest = nearest;
+#if PAN_ARCH >= 6
       cfg.clamp_integer_array_indices = true;
+#endif
    }
 
    const struct mali_render_blit blit = {
@@ -970,6 +994,246 @@ blit_region_v7(struct mali_cmd_buffer *cmd, const struct mali_image *src,
       const int32_t s = CLAMP(sz0 + (int32_t)floor((double)num / den), smin, smax - 1);
       blit_layers_v7(cmd, src, dst, r, filter, src3d ? (uint32_t)s : src_base,
                      dst3d ? (uint32_t)z : dst_base, 1);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   }
+}
+
+/* ---------------------------------------------------------------------- */
+/* Resolves (v7)                                                           */
+
+/* One side of a resolve: the multisampled source or the single-sampled
+ * target, a plane at a level from a layer, read or written in `format`. */
+struct resolve_side {
+   const struct mali_image *image;
+   unsigned plane, level, layer;
+   enum pipe_format format;
+};
+
+/*
+ * One resolve pass (MALI_META_FS_RESOLVE): into the targets of color, z
+ * and s that have an image, `layers` layers, inside `area` of the target
+ * (the rest of each tile is kept); the source read at the target position
+ * + (dx, dy). z_mode / s_mode: the depth and stencil VkResolveModeFlagBits,
+ * 0 keeping the target's own (its texture stands in for the source).
+ */
+static void
+resolve_pass_v7(struct mali_cmd_buffer *cmd, const struct resolve_side src[3],
+                const struct resolve_side dst[3], unsigned z_mode, unsigned s_mode,
+                VkRect2D area, int32_t dx, int32_t dy, uint32_t layers)
+{
+   const struct resolve_side *any = dst[0].image ? &dst[0] : dst[1].image ? &dst[1] : &dst[2];
+   if (!any->image || !area.extent.width || !area.extent.height)
+      return;
+
+   unsigned samples = 1;
+   for (unsigned k = 0; k < 3; k++) {
+      if (src[k].image)
+         samples = MAX2(samples, src[k].image->vk.samples);
+   }
+   struct mali_meta_fs_key key = {
+      .layered = layers > 1,
+      .ms_log2 = util_logbase2(samples),
+      .z_mode = z_mode,
+      .s_mode = s_mode,
+   };
+   const int32_t x0 = area.offset.x, y0 = area.offset.y;
+   struct mali_meta_fs_push push = {
+      .area = {x0, y0, x0 + (int32_t)area.extent.width - 1, y0 + (int32_t)area.extent.height - 1},
+      .copy_delta = {dx, dy},
+   };
+   struct mali_render_desc d = {
+      .width = u_minify(any->image->vk.extent.width, any->level),
+      .height = u_minify(any->image->vk.extent.height, any->level),
+      .area = area,
+      .layer_count = layers,
+   };
+
+   /* Textures in the shader's order: colour source and target, then
+    * depth's, then stencil's. */
+   uint32_t tex[6][8];
+   unsigned ntex = 0;
+   bool ok = true;
+   for (unsigned k = 0; k < 3; k++) {
+      const struct resolve_side *t = &dst[k];
+      if (!t->image)
+         continue;
+      const struct resolve_side *s = src[k].image ? &src[k] : t;
+      ok = ok && MALI_PER_ARCH(cmd_pack_plane_texture)(cmd, s->image, s->plane, s->format,
+                                                       s->level, s->layer, layers, tex[ntex++]);
+      ok = ok && MALI_PER_ARCH(cmd_pack_plane_texture)(cmd, t->image, t->plane, t->format,
+                                                       t->level, t->layer, layers, tex[ntex++]);
+      const struct mali_fb_target ft = {
+         .image = t->image,
+         .plane = t->plane,
+         .level = t->level,
+         .layer = t->layer,
+         .format = t->format,
+         .load = MALI_ATT_LOAD_DONT_CARE,
+         .store = true,
+         .always_write = true,
+      };
+      if (k == 0) {
+         key.rt_op[0] = MALI_META_FS_RESOLVE;
+         key.rt_type[0] = fs_type(t->format);
+         d.rt_count = 1;
+         d.rt[0] = ft;
+      } else if (k == 1) {
+         key.z_op = MALI_META_FS_RESOLVE;
+         d.z = ft;
+      } else {
+         key.s_op = MALI_META_FS_RESOLVE;
+         d.s = ft;
+      }
+   }
+   if (!ok) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
+   uint32_t sampler[8];
+   pan_cast_and_pack(sampler, SAMPLER, cfg) {
+      cfg.seamless_cube_map = false;
+      cfg.normalized_coordinates = false;
+      cfg.minify_nearest = true;
+      cfg.magnify_nearest = true;
+#if PAN_ARCH >= 6
+      cfg.clamp_integer_array_indices = true;
+#endif
+   }
+   const struct mali_render_blit blit = {
+      .key = &key,
+      .push = &push,
+      .textures = (const uint32_t(*)[8])tex,
+      .texture_count = ntex,
+      .sampler = sampler,
+   };
+   d.blit = &blit;
+   transfer_pass(cmd, &d);
+}
+
+static struct resolve_side
+target_side(const struct mali_fb_target *t)
+{
+   return (struct resolve_side){t->image, t->plane, t->level, t->layer, t->format};
+}
+
+static struct resolve_side
+resolve_dst_side(const struct mali_fb_resolve *r)
+{
+   return (struct resolve_side){r->image, r->plane, r->level, r->layer, r->format};
+}
+
+/* The other aspect's plane of a depth/stencil target `img`, kept by a
+ * resolve that writes only one of them (both are written back). */
+static struct resolve_side
+keep_side(const struct mali_fb_resolve *r, VkImageAspectFlagBits aspect)
+{
+   const struct mali_image *img = r->image;
+   const bool has = aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? vk_format_has_depth(img->vk.format)
+                                                        : vk_format_has_stencil(img->vk.format);
+   if (!has)
+      return (struct resolve_side){0};
+   const unsigned plane = aspect_plane(img, aspect);
+   return (struct resolve_side){img, plane, r->level, r->layer, img->planes[plane].format};
+}
+#endif /* PAN_ARCH < 9 */
+
+void
+MALI_PER_ARCH(cmd_resolve_attachments)(struct mali_cmd_buffer *cmd,
+                                       const struct mali_render_desc *desc)
+{
+#if PAN_ARCH < 9
+   /* The pass's fragment jobs wrote the multisampled targets; the
+    * resolves read them through the texture unit. */
+   mali_jm_cmd_barrier(cmd,
+                       VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                          VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+   VkRect2D area = desc->area;
+   area.offset.x = MAX2(area.offset.x, 0);
+   area.offset.y = MAX2(area.offset.y, 0);
+   area.extent.width = MIN2(area.extent.width, desc->width - MIN2((uint32_t)area.offset.x, desc->width));
+   area.extent.height =
+      MIN2(area.extent.height, desc->height - MIN2((uint32_t)area.offset.y, desc->height));
+   const uint32_t layers = MAX2(desc->layer_count, 1);
+
+   for (unsigned i = 0; i < desc->rt_count; i++) {
+      const struct mali_fb_resolve *res = &desc->rt_resolve[i];
+      if (!res->image)
+         continue;
+      const struct resolve_side src[3] = {target_side(&desc->rt[i])};
+      const struct resolve_side dst[3] = {resolve_dst_side(res)};
+      resolve_pass_v7(cmd, src, dst, 0, 0, area, 0, 0, layers);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   }
+
+   const struct mali_fb_resolve *zr = &desc->z_resolve, *sr = &desc->s_resolve;
+   const bool same = zr->image && sr->image && zr->image == sr->image &&
+                     zr->level == sr->level && zr->layer == sr->layer;
+   if (same) {
+      const struct resolve_side src[3] = {{0}, target_side(&desc->z), target_side(&desc->s)};
+      const struct resolve_side dst[3] = {{0}, resolve_dst_side(zr), resolve_dst_side(sr)};
+      resolve_pass_v7(cmd, src, dst, zr->mode, sr->mode, area, 0, 0, layers);
+      return;
+   }
+   if (zr->image) {
+      const struct resolve_side src[3] = {{0}, target_side(&desc->z)};
+      const struct resolve_side dst[3] = {{0}, resolve_dst_side(zr),
+                                          keep_side(zr, VK_IMAGE_ASPECT_STENCIL_BIT)};
+      resolve_pass_v7(cmd, src, dst, zr->mode, 0, area, 0, 0, layers);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+   }
+   if (sr->image) {
+      const struct resolve_side src[3] = {{0}, {0}, target_side(&desc->s)};
+      const struct resolve_side dst[3] = {{0}, keep_side(sr, VK_IMAGE_ASPECT_DEPTH_BIT),
+                                          resolve_dst_side(sr)};
+      resolve_pass_v7(cmd, src, dst, 0, sr->mode, area, 0, 0, layers);
+   }
+#else
+   (void)cmd;
+   (void)desc;
+#endif
+}
+
+#if PAN_ARCH < 9
+/* vkCmdResolveImage2: colour only (Vulkan's rule without
+ * VK_KHR_maintenance10), each region one resolve pass. */
+VKAPI_ATTR void VKAPI_CALL
+MALI_PER_ARCH(CmdResolveImage2)(VkCommandBuffer commandBuffer, const VkResolveImageInfo2 *info)
+{
+   VK_FROM_HANDLE(mali_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(mali_image, src, info->srcImage);
+   VK_FROM_HANDLE(mali_image, dst, info->dstImage);
+
+   if (cmd->gfx.render.active)
+      return;
+
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const VkImageResolve2 *r = &info->pRegions[i];
+      if (!(r->dstSubresource.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT))
+         continue;
+      const uint32_t layers = vk_image_subresource_layer_count(&dst->vk, &r->dstSubresource);
+      const unsigned dlevel = r->dstSubresource.mipLevel;
+      const int32_t x0 = MAX2(r->dstOffset.x, 0), y0 = MAX2(r->dstOffset.y, 0);
+      const uint32_t dw = u_minify(dst->vk.extent.width, dlevel);
+      const uint32_t dh = u_minify(dst->vk.extent.height, dlevel);
+      if ((uint32_t)x0 >= dw || (uint32_t)y0 >= dh)
+         continue;
+      const VkRect2D area = {{x0, y0},
+                             {MIN2(r->extent.width, dw - x0), MIN2(r->extent.height, dh - y0)}};
+      const struct resolve_side s[3] = {{src, 0, r->srcSubresource.mipLevel,
+                                         r->srcSubresource.baseArrayLayer, src->planes[0].format}};
+      const struct resolve_side d[3] = {{dst, 0, dlevel, r->dstSubresource.baseArrayLayer,
+                                         dst->planes[0].format}};
+      resolve_pass_v7(cmd, s, d, 0, 0, area, r->srcOffset.x - r->dstOffset.x,
+                      r->srcOffset.y - r->dstOffset.y, layers);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
    }
@@ -1043,7 +1307,9 @@ MALI_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer, const VkBlitImageInf
          cfg.normalized_coordinates = true;
          cfg.minify_nearest = nearest;
          cfg.magnify_nearest = nearest;
+#if PAN_ARCH >= 6
          cfg.clamp_integer_array_indices = true;
+#endif
       }
 
       const struct mali_render_blit blit = {

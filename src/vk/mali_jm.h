@@ -53,8 +53,25 @@
 
 #include "kbase/kbase.h"
 
-#if !defined(PAN_ARCH) || (PAN_ARCH != 7 && PAN_ARCH != 9)
-#error "mali_jm.h is the job manager back half: build with PAN_ARCH=7 or 9"
+#if !defined(PAN_ARCH) || (PAN_ARCH != 5 && PAN_ARCH != 7 && PAN_ARCH != 9)
+#error "mali_jm.h is the job manager back half: build with PAN_ARCH=5, 7 or 9"
+#endif
+
+#if PAN_ARCH == 5
+/* The vertex count the tiler's hierarchy is sized for: the polygon list and
+ * the FBD have to agree on it. */
+#define MALI_V5_TILER_VERTEX_COUNT 4096
+/* A fixed tiler heap for now, no growth. */
+#define MALI_V5_TILER_HEAP_SIZE (32u << 20)
+struct mali_cmd_buffer;
+struct mali_render_state;
+bool mali_v5_fb_needs_preload(const struct mali_render_state *r);
+bool mali_v5_fb_preload(struct mali_cmd_buffer *cmd, struct mali_render_state *r);
+/* A Midgard texture table holds pointers to Texture descriptors. */
+#define MALI_TEX_TABLE_ENTRY_SIZE 8
+#include "pan_encoder.h"
+#else
+#define MALI_TEX_TABLE_ENTRY_SIZE pan_size(TEXTURE)
 #endif
 #include "genxml/gen_macros.h"
 
@@ -212,7 +229,15 @@ struct mali_jm_draw_tmpl {
 #define MALI_V7_VARY_BUF_GENERAL 0
 #define MALI_V7_VARY_BUF_POSITION 1
 #define MALI_V7_VARY_BUF_PSIZ 2
+#if PAN_ARCH == 5
+/* Midgard reads these as varyings with special buffers. */
+#define MALI_V5_VARY_BUF_FRAGCOORD 3
+#define MALI_V5_VARY_BUF_FACE 4
+#define MALI_V5_VARY_BUF_PNTCOORD 5
+#define MALI_V7_VARY_BUF_COUNT 6
+#else
 #define MALI_V7_VARY_BUF_COUNT 3
+#endif
 
 /*
  * The v7 descriptor tables of one stage of a draw or dispatch
@@ -229,6 +254,12 @@ struct mali_v7_desc_tables {
     * images' Attribute Buffer pairs, Texture and Sampler descriptors (a
     * dummy Sampler for a shader with textures and no sampler). */
    uint64_t tables[MALI_V7_DESC_TABLE_COUNT];
+#if PAN_ARCH == 5
+   /* Midgard fills the tables on the CPU (mali_jm_desc_v7.c). */
+   void *tables_cpu[MALI_V7_DESC_TABLE_COUNT];
+   const void *sets_cpu[MALI_MAX_SETS];
+   void *img_attribs_cpu;
+#endif
    uint64_t img_attribs;                      /* the images' Attribute descriptors */
    uint64_t dyn_ssbos;                        /* the dynamic storage buffer table */
    uint64_t sets[MALI_MAX_SETS];              /* the bound sets' memory, 0 when unbound */
@@ -248,6 +279,9 @@ struct mali_v7_desc_tables {
  * below. A draw packs its two jobs from these and its own counts.
  */
 struct mali_jm_draw_tmpl {
+#if PAN_ARCH == 5
+   uint64_t v5_last_blend_pc; /* the last blend shader, for the RSD; 0 without */
+#endif
    /* Per pipeline (MALI_GFX_DIRTY_PIPELINE). */
    uint32_t prim0;          /* Primitive word 0 without index type and provoking vertex */
    uint32_t dcd0;           /* Draw word 0: the baked culling / front face / flat bits */
@@ -333,6 +367,7 @@ struct mali_jm_cmd {
    struct mali_ptr pend_tiler[MALI_V7_TILER_DEFER];
    uint16_t pend_tiler_dep1[MALI_V7_TILER_DEFER];
    uint8_t pend_tilers;          /* pending, oldest first */
+   uint64_t v5_last_tsd; /* Midgard: the descriptor of the layer last tiled */
    bool tiler_defer;
    /* vkCmdSetIndexRangeMALISX2: the smallest and largest index of the
     * next indexed draw, if it is the one named (index buffer, first index,
@@ -350,6 +385,14 @@ struct mali_jm_cmd {
     * and not touching. Empty unless the command buffer has such a
     * transfer. */
    struct util_dynarray buf_writes;
+   /* The varying heap of the indirect draws (mali_jm_indirect_v7.c), in
+    * command memory; hdr_cpu NULL until the first indirect draw. */
+   struct {
+      uint32_t *hdr_cpu;   /* bottom (bytes taken), overflow flag */
+      uint64_t hdr_gpu;
+      uint64_t base;
+      uint32_t size;
+   } ind_heap;
 #endif
 };
 
@@ -502,6 +545,11 @@ void mali_jm_cmd_mark_frag_transfer(struct mali_cmd_buffer *cmd);
  * (slabs are recycled without clearing). {0} on failure, with the command
  * buffer's error set.
  */
+/* mali_jm_cmd_add_job for a job whose memory is already allocated: a patch
+ * job in front of it needs its address. */
+struct mali_ptr mali_jm_cmd_add_job_at(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c,
+                                       struct mali_ptr job, enum mali_job_type type, bool barrier,
+                                       uint16_t dep1);
 struct mali_ptr mali_jm_cmd_add_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c,
                                     enum mali_job_type type, unsigned size, bool barrier,
                                     uint16_t dep1);
@@ -792,6 +840,104 @@ uint64_t mali_v7_meta_viewport(struct mali_cmd_buffer *cmd, uint32_t minx, uint3
  * set.
  */
 void mali_v7_note_buffer_write(struct mali_cmd_buffer *cmd, uint64_t addr, uint64_t size);
+
+/* ---------------------------------------------------------------------- */
+/* Indirect draws and dispatches (mali_jm_indirect_v7.c)                   */
+
+/*
+ * What the patch job of an indirect draw reads (one per draw, in command
+ * memory). The job runs in front of the draw's Vertex job and writes the
+ * fields that depend on the counts: the two jobs' types (Null for an empty
+ * draw), Invocations and Draw words, the Tiler job's Primitive and point
+ * size array, the varying buffers (from the heap), the vertex binding's
+ * Attribute Buffers and the vertex shader's first-vertex system values.
+ */
+struct mali_v7_indirect_vb {
+   uint64_t w0;              /* the 1D Attribute Buffer's word 0 (pointer | type), 0: unbound */
+   uint32_t stride, size;
+   uint32_t per_instance, divisor;
+};
+
+/* What a patch job reads for an instanced draw or firstInstance, in memory. */
+struct mali_v7_draw_indirect_cold {
+   uint64_t heap_hdr;
+   uint32_t minmax[2];       /* the index scan's result (reset to ~0, 0 for every run) */
+   uint32_t verts_per_prim;
+   /* The instance-rate attributes, whose offsets take firstInstance x
+    * stride: attribute index, offset without it, stride. */
+   struct {
+      uint32_t index, offset, stride;
+   } inst_attr[MALI_MAX_VS_ATTRIBS];
+   struct mali_v7_indirect_vb vb[MALI_MAX_VBS];
+};
+
+/*
+ * The patch job's inputs, in its FAU block rather than in memory: a field is
+ * then an instruction's operand, where in memory it would be a LOAD and a
+ * clause of its own, and on the G31 most of a patch job's time is fetching its
+ * code (its L2 lines are gone by the next draw).
+ */
+struct mali_v7_draw_indirect_info {
+   uint64_t cmd;             /* VkDraw(Indexed)IndirectCommand */
+   uint64_t vertex_job;
+   uint64_t tiler_job;       /* 0 without a Tiler job (rasterizer discard) */
+   uint64_t vary_bufs;       /* MALI_V7_VARY_BUF_COUNT Attribute Buffers, strides set */
+   uint64_t attrib_bufs;     /* two Attribute Buffers per vertex binding */
+   uint64_t heap_hdr, heap_base;   /* heap_hdr: only on its way to the cold part */
+   uint64_t indices;         /* the bound index buffer */
+   uint64_t fau_first_vertex;   /* the VS FAU words, 0 when the shader does not read them */
+   uint64_t fau_raw_offset;
+   uint64_t fau_base_instance;
+   uint64_t attribs;         /* the vertex shader's Attribute descriptors */
+   uint64_t cold;            /* struct mali_v7_draw_indirect_cold */
+   uint32_t heap_size;
+   uint32_t ib_count;        /* indices in the bound range */
+   uint32_t restart;         /* primitive restart enabled */
+   uint32_t psiz;            /* the Tiler job takes the point size array */
+   uint32_t num_vbs;
+   uint32_t idvs;            /* vertex_job and tiler_job are one Indexed Vertex job */
+   uint32_t vertex_draw;     /* the vertex shader's Draw section in vertex_job */
+   uint32_t num_inst_attrs;
+   uint32_t vary_stride[MALI_V7_VARY_BUF_COUNT];
+   /* Midgard: the gl_VertexID and gl_InstanceID Attribute Buffers' index
+    * (emit_attributes), which an instanced draw rewrites. */
+   uint32_t v5_special;
+};
+
+struct mali_v7_dispatch_indirect_info {
+   uint64_t cmd;             /* VkDispatchIndirectCommand */
+   uint64_t job;
+   uint64_t fau_groups[3];   /* num_work_groups.x/y/z in the FAU block, 0 when not read */
+   uint32_t local_packed;    /* the workgroup size part of Invocations */
+   uint32_t shifts;          /* size Y shift | size Z shift << 5 | workgroups X shift << 10 */
+};
+
+/* The patch shader m (MALI_META_V7_*), compiled on first use; NULL with the
+ * command buffer's error set on failure. */
+const struct mali_shader *mali_v7_indirect_shader(struct mali_cmd_buffer *cmd,
+                                                  enum mali_meta_shader m);
+
+/* A patch job: shader s on chain c with info (a GPU address) as its push
+ * constant, Dependency 1 = dep1, the Barrier bit when barrier, and
+ * Suppress Prefetch (the job manager must not read the next job before
+ * this one has written it). *index: its job index. */
+bool mali_v7_indirect_job(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c,
+                          const struct mali_shader *cs, const void *push, uint32_t push_size,
+                          bool barrier, uint16_t dep1, uint16_t *index);
+
+/* The address of the 32-bit system value at byte offset off of the sysvals
+ * struct in the FAU block at block (the shader's packing, cmd_gfx_fau);
+ * 0 when the shader does not read it. */
+uint64_t mali_v7_fau_sysval_addr(const struct mali_shader *s, uint64_t block, unsigned off);
+
+/* The command buffer's varying heap (allocated with the first indirect
+ * draw): fills the info's heap fields. False on failure, with the error
+ * set. */
+bool mali_v7_indirect_heap(struct mali_cmd_buffer *cmd, struct mali_v7_draw_indirect_info *info);
+
+/* At reset: a heap that ran out (its draws were dropped) makes the next
+ * ones bigger. */
+void mali_v7_indirect_heap_check(struct mali_cmd_buffer *cmd);
 #endif /* PAN_ARCH < 9 */
 
 /* ---------------------------------------------------------------------- */
@@ -874,6 +1020,8 @@ struct mali_jm_atom_info {
 #define MALI_JM_HEAP_GROW_HITS 8
 #define MALI_JM_HEAP_CHUNK (2ull << 20)
 #define MALI_JM_HEAP_SLOT_SIZE (256ull << 20)
+#define MALI_JM_HEAP_STATS_RING 256
+#define MALI_JM_HEAP_STATS_STRIDE 64
 
 struct mali_jm_heap {
    simple_mtx_t lock;
@@ -884,6 +1032,15 @@ struct mali_jm_heap {
     * most tiled batches one of those had. */
    uint32_t win_len, win_hits, win_max;
    struct mali_kbase_bo bo[MALI_JM_HEAP_SLOTS_MAX];
+   /* MALISX2_HEAP_STATS=1 (debug): the descriptors live in this ring of
+    * CPU-readable memory instead of command memory, so the Bottom and Top
+    * the GPU left in them can be read when an entry comes round again
+    * (mali_jm_heap.c, stats_note). */
+   struct mali_kbase_bo stats_bo;
+   uint32_t stats_next;
+   uint64_t stats_takes;
+   uint64_t stats_max_bottom, stats_max_top, stats_sum_bottom, stats_read;
+   uint64_t stats_base[MALI_JM_HEAP_STATS_RING];
 };
 
 #define MALI_JM_EVENTS_PER_READ 32
@@ -1105,10 +1262,14 @@ extern const struct vk_sync_type MALI_PER_ARCH(sync_type);
 /* The device's sync types, binary first and then the timeline semaphore
  * type wrapped around it (mali_sync.c): what vk_physical_device_init gets. */
 const struct vk_sync_type *const *MALI_PER_ARCH(sync_types)(void);
+/* The same without sync-file import/export, for kernels without sync files. */
+const struct vk_sync_type *const *MALI_PER_ARCH(sync_types_no_sync_file)(void);
 
 /* Whether sync is one value of a timeline semaphore (a point sync): the
  * queue does not consume those when it waits on them. */
 bool MALI_PER_ARCH(sync_is_timeline_point)(const struct vk_sync *sync);
+/* The binary type of either set (sync_types or sync_types_no_sync_file). */
+bool MALI_PER_ARCH(sync_is_binary)(const struct vk_sync *sync);
 
 void MALI_PER_ARCH(sync_clear)(struct mali_sync *s);
 

@@ -33,6 +33,10 @@
 #include "vk_alloc.h"
 #include "vk_util.h"
 
+/* VK_EXT_memory_budget's heapUsage: the bytes this process has allocated,
+ * over every instance and device (the extension's usage is per process). */
+uint64_t mali_heap_used;
+
 void
 mali_memory_type_kbase_flags(const struct mali_physical_device *pdev,
                              uint32_t type_index, uint64_t *flags,
@@ -296,7 +300,7 @@ out:
 
    /* VK_EXT_memory_budget's heapUsage: the kbase region's real size (page
     * rounded), not the requested size. */
-   p_atomic_add(&pdev->heap_used, (int64_t)mem->bo.size);
+   p_atomic_add(&mali_heap_used, (int64_t)mem->bo.size);
 
    *pMem = mali_device_memory_to_handle(mem);
    return VK_SUCCESS;
@@ -328,7 +332,7 @@ mali_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
    if (!mem)
       return;
 
-   p_atomic_add(&mali_device_physical(dev)->heap_used, -(int64_t)mem->bo.size);
+   p_atomic_add(&mali_heap_used, -(int64_t)mem->bo.size);
 
    if (mem->dmabuf_fd >= 0) {
       if (mem->map)

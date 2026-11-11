@@ -158,6 +158,23 @@ mali_kbase_gpu_props_decode(const void *stream, size_t size,
    /* Derived values. PRODUCT_ID is GPU_ID bits 31:16: arch major, arch
     * minor, arch rev, product major, 4 bits each. */
    props->arch_major = (props->product_id >> 12) & 0xf;
+   /* Midgard's product ids are plain numbers (0x860): the architecture is Mesa's pan_arch. */
+   switch (props->product_id) {
+   case 0x600:
+   case 0x620:
+   case 0x720:
+      props->arch_major = 4;
+      break;
+   case 0x750:
+   case 0x820:
+   case 0x830:
+   case 0x860:
+   case 0x880:
+      props->arch_major = 5;
+      break;
+   default:
+      break;
+   }
    props->arch_minor = (props->product_id >> 8) & 0xf;
    props->arch_rev = (props->product_id >> 4) & 0xf;
    props->product_major = props->product_id & 0xf;

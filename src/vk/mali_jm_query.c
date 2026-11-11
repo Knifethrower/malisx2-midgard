@@ -59,6 +59,17 @@ MALI_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer, VkQueryPool _poo
    /* A few queries (ARMSX2 resets two at a time): Write Value jobs, one per
     * counter and one for the availability word. */
    if ((uint64_t)queryCount * (pool->val_count + 1) <= 2 * MALI_QUERY_RESET_JOBS_MAX) {
+      /* An occlusion query's availability word is written on the fragment
+       * chain (CmdEndQuery, cmd_oq_pass_end), which runs after the open
+       * batch's vtc chain: a reset recorded after the pass must wait for it,
+       * or the pass sets the word again behind the reset (CTS
+       * occlusion_query.copy_reset_results_*). Timestamp pools keep the
+       * barrier-free path ARMSX2 resets every frame at the start of its
+       * command buffers. */
+      if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION)
+         mali_jm_cmd_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                             VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                             VK_ACCESS_2_MEMORY_WRITE_BIT);
       /* Not valid inside a render pass instance (Vulkan). */
       struct mali_jm_chain *c = mali_jm_cmd_vtc(cmd);
       if (!c)
@@ -93,6 +104,17 @@ MALI_PER_ARCH(CmdResetQueryPool)(VkCommandBuffer commandBuffer, VkQueryPool _poo
  * pipe and "all commands", because a batch's fragment atom already
  * depends on its own vtc atom and the pass/dispatch recorded since asks
  * for the latest point reached so far either way. */
+/* Inside a multiview pass a query or timestamp takes one query per view,
+ * consecutive (Vulkan "Queries" with multiview): the views' count. The
+ * first query of an occlusion query gets the whole count and the others 0,
+ * which the specification allows; a timestamp is written to all of them. */
+static uint32_t
+multiview_queries(const struct mali_cmd_buffer *cmd)
+{
+   const uint32_t vm = cmd->gfx.render.active ? cmd->gfx.render.desc.view_mask : 0;
+   return vm ? util_bitcount(vm) : 1;
+}
+
 static bool
 stage_is_vtc_only(VkPipelineStageFlags2 stage)
 {
@@ -119,11 +141,15 @@ MALI_PER_ARCH(CmdWriteTimestamp)(VkCommandBuffer commandBuffer, VkPipelineStageF
                                 : mali_jm_cmd_frag(cmd, false);
    if (!c)
       return;
-   if (!mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_SYSTEM_TIMESTAMP,
-                                mali_query_val_va(pool, query), 0, true))
-      return;
-   mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_IMMEDIATE_64,
-                           mali_query_avail_va(pool, query), 1, true);
+   const uint32_t n = multiview_queries(cmd);
+   for (uint32_t i = 0; i < n; i++) {
+      if (!mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_SYSTEM_TIMESTAMP,
+                                   mali_query_val_va(pool, query + i), 0, true))
+         return;
+      if (!mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_IMMEDIATE_64,
+                                   mali_query_avail_va(pool, query + i), 1, true))
+         return;
+   }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -196,10 +222,14 @@ MALI_PER_ARCH(CmdBeginQuery)(VkCommandBuffer commandBuffer, VkQueryPool _pool, u
     * a barrier here would hold the pass's tiling back until every draw
     * before it was done. One job per counter (one on v9, one per shader
     * core ID on v7). */
-   for (uint32_t k = 0; k < pool->val_count; k++) {
-      if (!mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_ZERO, counter + (uint64_t)k * 8, 0,
-                                   false))
-         return;
+   const uint32_t n = multiview_queries(cmd);
+   for (uint32_t i = 0; i < n; i++) {
+      const uint64_t qc = mali_query_val_va(pool, query + i);
+      for (uint32_t k = 0; k < pool->val_count; k++) {
+         if (!mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_ZERO, qc + (uint64_t)k * 8, 0,
+                                      false))
+            return;
+      }
    }
 
    d->oq_addr = counter;
@@ -222,11 +252,14 @@ MALI_PER_ARCH(CmdEndQuery)(VkCommandBuffer commandBuffer, VkQueryPool _pool, uin
 
    const uint64_t avail = mali_query_avail_va(pool, query);
    if (cmd->gfx.render.active) {
-      uint64_t *slot = util_dynarray_grow(&cmd->jm.oq_done, uint64_t, 1);
-      if (slot)
-         *slot = avail;
-      else
+      const uint32_t n = multiview_queries(cmd);
+      uint64_t *slot = util_dynarray_grow(&cmd->jm.oq_done, uint64_t, n);
+      if (slot) {
+         for (uint32_t i = 0; i < n; i++)
+            slot[i] = mali_query_avail_va(pool, query + i);
+      } else {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
       return;
    }
    struct mali_jm_chain *c = mali_jm_cmd_frag(cmd, false);

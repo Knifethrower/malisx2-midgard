@@ -449,9 +449,11 @@ copy_from_afbc(struct mali_cmd_buffer *cmd, const struct mali_image *img, unsign
    if (!w || !h || !layers)
       return;
 #if PAN_ARCH < 9
-   /* v7: read in the plane's own format, packed into bits in the shader. */
+   /* v7: read in the plane's own format, packed into bits in the shader;
+    * four texels an invocation into a linear destination. */
+   const bool x4 = dst->tile_shift == 0;
    const struct mali_shader *s =
-      MALI_PER_ARCH(meta_copy_tex_fmt_get)(cmd, v7_copy_fmt(img, plane));
+      MALI_PER_ARCH(meta_copy_tex_fmt_get)(cmd, v7_copy_fmt(img, plane), x4);
 #else
    const unsigned elem = util_format_get_blocksize(img->planes[plane].format);
    const struct mali_shader *s = MALI_PER_ARCH(meta_copy_tex_get)(cmd, util_logbase2(elem));
@@ -477,7 +479,12 @@ copy_from_afbc(struct mali_cmd_buffer *cmd, const struct mali_image *img, unsign
       .height = h,
       .dst_tile_shift = dst->tile_shift,
    };
-   const uint32_t groups[3] = {DIV_ROUND_UP(w, MALI_META_COPY_WG),
+#if PAN_ARCH < 9
+   const uint32_t cols = x4 ? DIV_ROUND_UP(w, 4) : w;
+#else
+   const uint32_t cols = w;
+#endif
+   const uint32_t groups[3] = {DIV_ROUND_UP(cols, MALI_META_COPY_WG),
                                DIV_ROUND_UP(h, MALI_META_COPY_WG), layers};
    MALI_PER_ARCH(cmd_dispatch_meta)(cmd, s, &push, sizeof(push), groups,
                           (const uint32_t(*)[8])tex, 1);

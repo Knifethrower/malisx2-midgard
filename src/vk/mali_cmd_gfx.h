@@ -706,8 +706,10 @@ MALI_PER_ARCH_DECL(const struct mali_shader *, meta_copy_tex_get,
 /* v7: the same copy with the source, an AFBC plane, read through texture 0
  * in the copy format `fmt` (not RAW) and packed into the block's bits.
  * v7 cannot read an AFBC plane in the uint format of its block size. */
+/* x4: four texels per invocation into a linear destination (dispatch
+ * DIV_ROUND_UP(width, 4) invocations across). */
 MALI_PER_ARCH_DECL(const struct mali_shader *, meta_copy_tex_fmt_get,
-                   (struct mali_cmd_buffer *cmd, enum mali_meta_copy_fmt fmt));
+                   (struct mali_cmd_buffer *cmd, enum mali_meta_copy_fmt fmt, bool x4));
 #endif
 
 /* Frame shader Draw descriptors of a framebuffer descriptor: colour preload,

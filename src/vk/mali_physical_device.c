@@ -1328,6 +1328,9 @@ physical_device_create(struct mali_instance *instance, const char *path,
 
    /* Midgard: AFBC waits for milestone 6. */
    pdev->afbc = pdev->arch != 5 && !(pdev->arch == 7 && pdev->props.product_major == 3);
+   /* MALISX2_AFBC=0: no AFBC images (for measuring what compression costs). */
+   if (debug_get_bool_option("MALISX2_AFBC", true) == false)
+      pdev->afbc = false;
    pdev->timestamp_hz = timestamp_frequency();
    init_memory(pdev);
    /* driverInfo carries the shader cache ID, not the commit; say which build

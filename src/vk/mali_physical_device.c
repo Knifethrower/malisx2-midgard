@@ -497,6 +497,7 @@ device_extensions_for_arch(uint32_t arch)
       ext.KHR_depth_stencil_resolve = true;
       ext.EXT_shader_demote_to_helper_invocation = true;
       ext.KHR_vulkan_memory_model = true;
+      ext.KHR_buffer_device_address = true;
       ext.EXT_inline_uniform_block = true;
       ext.EXT_extended_dynamic_state = true;
       ext.EXT_extended_dynamic_state2 = true;
@@ -597,8 +598,8 @@ get_features(struct vk_features *f, uint32_t arch)
          .shaderDemoteToHelperInvocation = true,
          .vulkanMemoryModel = true,
          .vulkanMemoryModelDeviceScope = true,
-         /* Vulkan 1.3 batch 3: buffer device address is not offered yet: a
-          * pointer converted to a uvec2 and back loses the device. */
+         /* Vulkan 1.3 batch 3: buffer device address (64-bit global access). */
+         .bufferDeviceAddress = true,
          /* Vulkan 1.3 batch 4: inline uniform blocks. */
          .inlineUniformBlock = true,
          /* Vulkan 1.3 batch 5: extended dynamic state 1 and 2. */
@@ -1067,7 +1068,7 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       props->subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
       props->subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT;
       props->subgroupQuadOperationsInAllStages = false;
-      /* Vulkan 1.2 (milestone 8), as the G31: integer colour attachments
+      /* Vulkan 1.3 (milestone 8), as the G31: integer colour attachments
        * render single-sampled (mali_formats.c). */
       props->apiVersion = MALI_API_VERSION_V7;
       props->framebufferIntegerColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
@@ -1078,7 +1079,7 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    }
    if (p->arch_major == 7) {
       props->apiVersion = MALI_API_VERSION_V7;
-      /* Vulkan 1.2: integer colour attachments render single-sampled. */
+      /* Vulkan 1.3; integer colour attachments render single-sampled. */
       props->framebufferIntegerColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
       props->maxClipDistances = MALI_V7_MAX_CLIP_DISTANCES;
       props->maxCombinedClipAndCullDistances = MALI_V7_MAX_CLIP_DISTANCES;

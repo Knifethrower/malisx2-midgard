@@ -40,9 +40,9 @@
 extern uint64_t mali_heap_used;
 
 #define MALI_API_VERSION VK_MAKE_API_VERSION(0, 1, 1, VK_HEADER_VERSION)
-/* v7 devices report Vulkan 1.2 (mali_physical_device.c); the instance
- * reports the highest any device does. */
-#define MALI_API_VERSION_V7 VK_MAKE_API_VERSION(0, 1, 2, VK_HEADER_VERSION)
+/* v7 devices and Midgard (arch 5) report Vulkan 1.3 (mali_physical_device.c);
+ * the instance reports the highest any device does. */
+#define MALI_API_VERSION_V7 VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION)
 
 /* One queue family, one queue. */
 #define MALI_QUEUE_COUNT 1

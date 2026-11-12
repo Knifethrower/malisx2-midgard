@@ -467,6 +467,7 @@ device_extensions_for_arch(uint32_t arch)
          ext.EXT_inline_uniform_block = true;
          ext.EXT_extended_dynamic_state = true;
          ext.EXT_extended_dynamic_state2 = true;
+         ext.EXT_image_robustness = true;
          /* Vulkan 1.3 batch 1 (milestone 8, VULKAN13.md). */
          ext.KHR_synchronization2 = true;
          ext.EXT_private_data = true;
@@ -499,6 +500,7 @@ device_extensions_for_arch(uint32_t arch)
       ext.EXT_inline_uniform_block = true;
       ext.EXT_extended_dynamic_state = true;
       ext.EXT_extended_dynamic_state2 = true;
+      ext.EXT_image_robustness = true;
       /* Vulkan 1.3 batch 1 (milestone 8, VULKAN13.md). */
       ext.KHR_synchronization2 = true;
       ext.EXT_private_data = true;
@@ -602,6 +604,8 @@ get_features(struct vk_features *f, uint32_t arch)
          /* Vulkan 1.3 batch 5: extended dynamic state 1 and 2. */
          .extendedDynamicState = true,
          .extendedDynamicState2 = true,
+         /* Vulkan 1.3 batch 6: robust image access (mali_shader.c). */
+         .robustImageAccess = true,
       };
       return;
    }
@@ -745,6 +749,8 @@ get_features(struct vk_features *f, uint32_t arch)
       /* Vulkan 1.3 batch 5: extended dynamic state 1 and 2. */
       f->extendedDynamicState = true;
       f->extendedDynamicState2 = true;
+      /* Vulkan 1.3 batch 6: robust image access (mali_shader.c). */
+      f->robustImageAccess = true;
    }
 }
 

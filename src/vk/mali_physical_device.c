@@ -491,6 +491,10 @@ device_extensions_for_arch(uint32_t arch)
          ext.KHR_sampler_mirror_clamp_to_edge = true;
          ext.EXT_pipeline_creation_feedback = true;
          ext.EXT_tooling_info = true;
+         /* Milestone 11 batch B1: subgroup operations (MILESTONE11.md). */
+         ext.EXT_shader_subgroup_ballot = true;
+         ext.EXT_shader_subgroup_vote = true;
+         ext.KHR_shader_subgroup_rotate = true;
    }
    /* Midgard offers an extension once its milestone has proven it. */
    if (arch == 5) {
@@ -766,6 +770,9 @@ get_features(struct vk_features *f, uint32_t arch)
       f->subgroupSizeControl = true;
       f->computeFullSubgroups = true;
       f->shaderIntegerDotProduct = true;
+      /* Milestone 11 batch B1: rotate lowers to shuffle (bifrost_nir.c). */
+      f->shaderSubgroupRotate = true;
+      f->shaderSubgroupRotateClustered = true;
       /* Vulkan 1.3 batch 2: kraid takes demote; scoped barriers. */
       f->shaderDemoteToHelperInvocation = true;
       f->vulkanMemoryModel = true;
@@ -1131,6 +1138,15 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       /* The warp width: 8 lanes from 7.2 (G52, G76), 4 before it (G31 and
        * G51 at 7.0), as the compiler lowers subgroups for this GPU. */
       props->subgroupSize = bifrost_subgroup_size(7, pdev->model);
+      /* Milestone 11 batch B1: everything Mesa's Bifrost compiler lowers to
+       * ballot and read_invocation (bifrost_nir.c), as panvk offers;
+       * fragment and compute stages only (above). */
+      props->subgroupSupportedOperations =
+         VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
+         VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
+         VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
+         VK_SUBGROUP_FEATURE_CLUSTERED_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT |
+         VK_SUBGROUP_FEATURE_ROTATE_BIT | VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT;
    }
 
    if (p->arch_major == 5 || p->arch_major == 7) {

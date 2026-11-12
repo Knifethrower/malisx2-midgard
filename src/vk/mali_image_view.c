@@ -722,15 +722,18 @@ MALI_PER_ARCH(image_pack_plane_texture)(const struct mali_image *image, unsigned
                                         unsigned first_layer, unsigned layers,
                                         void *planes_cpu, uint64_t planes_gpu, uint32_t out[8])
 {
+   /* layers 0: the level of a 3D image as a 3D texture (a blit filtering
+    * in Z, mali_cmd_image.c). */
+   const bool as_3d = layers == 0;
    const struct view_src src = {
       .image = image,
       .plane = plane,
       .format = format,
-      .dim = MALI_TEXTURE_DIMENSION_2D,
+      .dim = as_3d ? MALI_TEXTURE_DIMENSION_3D : MALI_TEXTURE_DIMENSION_2D,
       .first_level = level,
       .levels = 1,
-      .first_layer = first_layer,
-      .layers = layers,
+      .first_layer = as_3d ? 0 : first_layer,
+      .layers = as_3d ? u_minify(image->vk.extent.depth, level) : layers,
    };
    static const unsigned char rgba[4] = {
       PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W,

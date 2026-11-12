@@ -596,7 +596,10 @@ struct mali_meta_fs_key {
    uint8_t ms_log2;
    /* RESOLVE of depth and stencil: the VkResolveModeFlagBits. */
    uint8_t z_mode, s_mode;
-   uint8_t pad[3];
+   /* Colour BLIT from a 3D texture at the normalized depth blit_layer (a
+    * LINEAR blit that scales Z, mali_cmd_image.c blit_region_v7). */
+   uint8_t blit_3d;
+   uint8_t pad[2];
 #if PAN_ARCH == 5
    /* Midgard packs some formats' outputs in the shader: the targets' formats
     * (enum pipe_format). Filled by meta_fs_get. */

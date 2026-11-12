@@ -477,6 +477,20 @@ device_extensions_for_arch(uint32_t arch)
          ext.EXT_subgroup_size_control = true;
          ext.KHR_shader_integer_dot_product = true;
          ext.KHR_format_feature_flags2 = true;
+         /* Milestone 11 batch A1: promoted extensions by name (MILESTONE11.md). */
+         ext.KHR_maintenance2 = true;
+         ext.KHR_multiview = true;
+         ext.KHR_maintenance3 = true;
+         ext.KHR_copy_commands2 = true;
+         ext.KHR_descriptor_update_template = true;
+         ext.KHR_device_group = true;
+         ext.KHR_storage_buffer_storage_class = true;
+         ext.KHR_relaxed_block_layout = true;
+         ext.KHR_shader_non_semantic_info = true;
+         ext.KHR_map_memory2 = true;
+         ext.KHR_sampler_mirror_clamp_to_edge = true;
+         ext.EXT_pipeline_creation_feedback = true;
+         ext.EXT_tooling_info = true;
    }
    /* Midgard offers an extension once its milestone has proven it. */
    if (arch == 5) {
@@ -511,7 +525,18 @@ device_extensions_for_arch(uint32_t arch)
       ext.EXT_subgroup_size_control = true;
       ext.KHR_shader_integer_dot_product = true;
       ext.KHR_format_feature_flags2 = true;
-
+      /* Milestone 11 batch A1: promoted extensions by name (MILESTONE11.md). */
+      ext.KHR_maintenance3 = true;
+      ext.KHR_copy_commands2 = true;
+      ext.KHR_descriptor_update_template = true;
+      ext.KHR_device_group = true;
+      ext.KHR_storage_buffer_storage_class = true;
+      ext.KHR_relaxed_block_layout = true;
+      ext.KHR_shader_non_semantic_info = true;
+      ext.KHR_map_memory2 = true;
+      /* KHR_sampler_mirror_clamp_to_edge: not on Midgard (m11_a1_names.py). */
+      ext.EXT_pipeline_creation_feedback = true;
+      ext.EXT_tooling_info = true;
    }
    return ext;
 }
@@ -607,6 +632,8 @@ get_features(struct vk_features *f, uint32_t arch)
          .extendedDynamicState2 = true,
          /* Vulkan 1.3 batch 6: robust image access (mali_shader.c). */
          .robustImageAccess = true,
+         /* Milestone 11 batch A1: no samplerMirrorClampToEdge on Midgard
+          * (B4G4R4A4 misreads with it, m11_a1_names.py). */
       };
       return;
    }
@@ -752,6 +779,8 @@ get_features(struct vk_features *f, uint32_t arch)
       f->extendedDynamicState2 = true;
       /* Vulkan 1.3 batch 6: robust image access (mali_shader.c). */
       f->robustImageAccess = true;
+      /* Milestone 11 batch A1. */
+      f->samplerMirrorClampToEdge = true;
    }
 }
 

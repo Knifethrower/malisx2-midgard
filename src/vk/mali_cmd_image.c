@@ -815,8 +815,11 @@ blit_axis(int32_t s0, int32_t s1, int32_t d0, int32_t d1, uint32_t size, float *
 static void
 blit_layers_v7(struct mali_cmd_buffer *cmd, const struct mali_image *src,
                const struct mali_image *dst, const VkImageBlit2 *r, VkFilter filter,
-               uint32_t src_layer, uint32_t dst_layer, uint32_t layers)
+               uint32_t src_layer, uint32_t dst_layer, uint32_t layers, float src_w)
 {
+   /* src_w >= 0: the colour source is the 3D level, sampled at that
+    * normalized depth (one destination slice, LINEAR). */
+   const bool src_3d_w = src_w >= 0.0f;
    const VkImageAspectFlags aspects = r->dstSubresource.aspectMask &
                                       (VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT |
                                        VK_IMAGE_ASPECT_STENCIL_BIT);
@@ -843,7 +846,7 @@ blit_layers_v7(struct mali_cmd_buffer *cmd, const struct mali_image *src,
    const enum pipe_format sfmt = src->planes[0].format;
    /* Plane 0 decides: a second plane is only ever S8 (mali_format_planes). */
    const unsigned sbytes = util_format_get_blocksize(sfmt);
-   const bool one_to_one =
+   const bool one_to_one = !src_3d_w &&
       src->vk.format == dst->vk.format && sx1 > sx0 && sy1 > sy0 &&
       r->dstOffsets[1].x > r->dstOffsets[0].x && r->dstOffsets[1].y > r->dstOffsets[0].y &&
       sx1 - sx0 == dx1 - dx0 && sy1 - sy0 == dy1 - dy0 &&
@@ -901,8 +904,12 @@ blit_layers_v7(struct mali_cmd_buffer *cmd, const struct mali_image *src,
       const enum pipe_format dfmt = dst->planes[0].format;
       key.rt_op[0] = MALI_META_FS_BLIT;
       key.rt_type[0] = fs_type(dfmt);
+      if (src_3d_w) {
+         key.blit_3d = 1;
+         push.blit_layer = src_w;
+      }
       ok = ok && MALI_PER_ARCH(cmd_pack_plane_texture)(cmd, src, 0, sfmt, slevel, src_layer,
-                                                       layers, tex[ntex++]);
+                                                       src_3d_w ? 0 : layers, tex[ntex++]);
       ok = ok && MALI_PER_ARCH(cmd_pack_plane_texture)(cmd, dst, 0, dfmt, dlevel, dst_layer,
                                                        layers, tex[ntex++]);
       d.rt_count = 1;
@@ -969,9 +976,8 @@ blit_layers_v7(struct mali_cmd_buffer *cmd, const struct mali_image *src,
  * its layers start at baseArrayLayer. With a 3D side, a region that maps
  * the slices one to one in order is one pass over them as layers; any
  * other region takes one pass per destination slice, from the source slice
- * under that slice's centre. The blit pass samples one slice per layer, so
- * Z is not filtered: a LINEAR blit that scales Z reads the nearest source
- * slice.
+ * under that slice's centre: NEAREST reads that slice, LINEAR samples the
+ * source as a 3D texture at the centre's depth, filtering between slices.
  */
 static void
 blit_region_v7(struct mali_cmd_buffer *cmd, const struct mali_image *src,
@@ -983,7 +989,7 @@ blit_region_v7(struct mali_cmd_buffer *cmd, const struct mali_image *src,
    const bool dst3d = dst->vk.image_type == VK_IMAGE_TYPE_3D;
    if (!src3d && !dst3d) {
       blit_layers_v7(cmd, src, dst, r, filter, src_base, dst_base,
-                     vk_image_subresource_layer_count(&dst->vk, &r->dstSubresource));
+                     vk_image_subresource_layer_count(&dst->vk, &r->dstSubresource), -1.0f);
       return;
    }
 
@@ -995,7 +1001,7 @@ blit_region_v7(struct mali_cmd_buffer *cmd, const struct mali_image *src,
       return;
    if (sz1 - sz0 == dz1 - dz0 || (smax - smin == 1 && dmax - dmin == 1)) {
       blit_layers_v7(cmd, src, dst, r, filter, src3d ? (uint32_t)smin : src_base,
-                     dst3d ? (uint32_t)dmin : dst_base, (uint32_t)(dmax - dmin));
+                     dst3d ? (uint32_t)dmin : dst_base, (uint32_t)(dmax - dmin), -1.0f);
       return;
    }
    for (int32_t z = dmin; z < dmax; z++) {
@@ -1003,8 +1009,15 @@ blit_region_v7(struct mali_cmd_buffer *cmd, const struct mali_image *src,
        * (blit_axis's mapping, doubled to keep it in integers). */
       const int32_t num = (2 * (z - dz0) + 1) * (sz1 - sz0), den = 2 * (dz1 - dz0);
       const int32_t s = CLAMP(sz0 + (int32_t)floor((double)num / den), smin, smax - 1);
+      /* LINEAR from a 3D source filters between slices: the centre's
+       * source depth, normalized to the level. */
+      const bool zlinear = src3d && filter != VK_FILTER_NEAREST &&
+                           (r->srcSubresource.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT);
+      const float w = zlinear ? (float)(sz0 + (double)num / den) /
+                                   (float)u_minify(src->vk.extent.depth, r->srcSubresource.mipLevel)
+                              : -1.0f;
       blit_layers_v7(cmd, src, dst, r, filter, src3d ? (uint32_t)s : src_base,
-                     dst3d ? (uint32_t)z : dst_base, 1);
+                     dst3d ? (uint32_t)z : dst_base, 1, w);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
    }

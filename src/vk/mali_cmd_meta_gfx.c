@@ -133,7 +133,10 @@ tex_op(nir_builder *b, nir_texop op, unsigned tex, nir_def *coord, bool array,
    nir_tex_instr *t = nir_tex_instr_create(b->shader, 4);
 #endif
    t->op = op;
-   t->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   /* Three coordinates without an array index: a 3D texture (BLIT with
+    * key.blit_3d). */
+   t->sampler_dim = !array && coord->num_components == 3 ? GLSL_SAMPLER_DIM_3D
+                                                         : GLSL_SAMPLER_DIM_2D;
    t->is_array = array;
    t->dest_type = type;
 #if PAN_ARCH < 9
@@ -404,8 +407,15 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
       }
 #endif
       case MALI_META_FS_BLIT: {
-         nir_def *uv = blit_coord(b, pos, layer);
-         nir_def *s = tex_op(b, nir_texop_txl, tex, uv, layer != NULL, type);
+         nir_def *uv;
+         if (key->blit_3d) {
+            nir_def *xy2 = blit_coord(b, pos, NULL);
+            uv = nir_vec3(b, nir_channel(b, xy2, 0), nir_channel(b, xy2, 1),
+                          push_load(b, 1, 32, offsetof(struct mali_meta_fs_push, blit_layer)));
+         } else {
+            uv = blit_coord(b, pos, layer);
+         }
+         nir_def *s = tex_op(b, nir_texop_txl, tex, uv, !key->blit_3d && layer != NULL, type);
          nir_def *d = fetch(b, tex + 1, xy, layer, type);
          tex += 2;
          v = nir_bcsel(b, inside, s, d);
@@ -611,8 +621,9 @@ MALI_PER_ARCH(cmd_pack_plane_texture)(struct mali_cmd_buffer *cmd, const struct 
                                       unsigned plane, enum pipe_format format, unsigned level,
                                       unsigned first_layer, unsigned layer_count, uint32_t out[8])
 {
+   /* layer_count 0: the whole level of a 3D image as a 3D texture. */
    struct mali_ptr p =
-      mali_cmd_alloc(cmd, mali_image_plane_texture_desc_size(image, layer_count), 64);
+      mali_cmd_alloc(cmd, mali_image_plane_texture_desc_size(image, MAX2(layer_count, 1)), 64);
    if (!p.cpu)
       return false;
    MALI_PER_ARCH(image_pack_plane_texture)(image, plane, format, level, first_layer, layer_count,

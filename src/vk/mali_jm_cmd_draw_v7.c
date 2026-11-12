@@ -1207,7 +1207,6 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
 #if PAN_ARCH == 5
       /* The view's own framebuffer descriptor names its polygon list. */
       t->tsd = mali_v5_layer_tsd(r, d->view_index);
-      BITSET_SET(cmd->gfx.render.v5_layers_used, d->view_index);
 #else
       t->tsd = r->tsd;
 #endif
@@ -1792,6 +1791,11 @@ draw_view(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    }
 
    if (tiling) {
+#if PAN_ARCH == 5
+      /* The layer has a polygon list only once a Tiler job writes it: a
+       * pass whose draws were all discarded keeps the empty list. */
+      BITSET_SET(cmd->gfx.render.v5_layers_used, cmd->gfx.draw.view_index);
+#endif
       /* A Tiler job is written here, its header and link when it goes into
        * the chain (mali_v7_link_tilers): behind a later draw's Vertex job,
        * in front of any other job, or when the batch closes. The tiler half

@@ -465,6 +465,8 @@ device_extensions_for_arch(uint32_t arch)
          ext.KHR_vulkan_memory_model = true;
          ext.KHR_buffer_device_address = true;
          ext.EXT_inline_uniform_block = true;
+         ext.EXT_extended_dynamic_state = true;
+         ext.EXT_extended_dynamic_state2 = true;
          /* Vulkan 1.3 batch 1 (milestone 8, VULKAN13.md). */
          ext.KHR_synchronization2 = true;
          ext.EXT_private_data = true;
@@ -495,6 +497,8 @@ device_extensions_for_arch(uint32_t arch)
       ext.EXT_shader_demote_to_helper_invocation = true;
       ext.KHR_vulkan_memory_model = true;
       ext.EXT_inline_uniform_block = true;
+      ext.EXT_extended_dynamic_state = true;
+      ext.EXT_extended_dynamic_state2 = true;
       /* Vulkan 1.3 batch 1 (milestone 8, VULKAN13.md). */
       ext.KHR_synchronization2 = true;
       ext.EXT_private_data = true;
@@ -595,6 +599,9 @@ get_features(struct vk_features *f, uint32_t arch)
           * pointer converted to a uvec2 and back loses the device. */
          /* Vulkan 1.3 batch 4: inline uniform blocks. */
          .inlineUniformBlock = true,
+         /* Vulkan 1.3 batch 5: extended dynamic state 1 and 2. */
+         .extendedDynamicState = true,
+         .extendedDynamicState2 = true,
       };
       return;
    }
@@ -735,6 +742,9 @@ get_features(struct vk_features *f, uint32_t arch)
       f->bufferDeviceAddress = true;
       /* Vulkan 1.3 batch 4: inline uniform blocks. */
       f->inlineUniformBlock = true;
+      /* Vulkan 1.3 batch 5: extended dynamic state 1 and 2. */
+      f->extendedDynamicState = true;
+      f->extendedDynamicState2 = true;
    }
 }
 

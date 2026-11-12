@@ -464,6 +464,7 @@ device_extensions_for_arch(uint32_t arch)
          ext.EXT_shader_demote_to_helper_invocation = true;
          ext.KHR_vulkan_memory_model = true;
          ext.KHR_buffer_device_address = true;
+         ext.EXT_inline_uniform_block = true;
          /* Vulkan 1.3 batch 1 (milestone 8, VULKAN13.md). */
          ext.KHR_synchronization2 = true;
          ext.EXT_private_data = true;
@@ -493,6 +494,7 @@ device_extensions_for_arch(uint32_t arch)
       ext.KHR_depth_stencil_resolve = true;
       ext.EXT_shader_demote_to_helper_invocation = true;
       ext.KHR_vulkan_memory_model = true;
+      ext.EXT_inline_uniform_block = true;
       /* Vulkan 1.3 batch 1 (milestone 8, VULKAN13.md). */
       ext.KHR_synchronization2 = true;
       ext.EXT_private_data = true;
@@ -591,6 +593,8 @@ get_features(struct vk_features *f, uint32_t arch)
          .vulkanMemoryModelDeviceScope = true,
          /* Vulkan 1.3 batch 3: buffer device address is not offered yet: a
           * pointer converted to a uvec2 and back loses the device. */
+         /* Vulkan 1.3 batch 4: inline uniform blocks. */
+         .inlineUniformBlock = true,
       };
       return;
    }
@@ -729,6 +733,8 @@ get_features(struct vk_features *f, uint32_t arch)
       f->vulkanMemoryModelDeviceScope = true;
       /* Vulkan 1.3 batch 3: buffer device address (64-bit global access). */
       f->bufferDeviceAddress = true;
+      /* Vulkan 1.3 batch 4: inline uniform blocks. */
+      f->inlineUniformBlock = true;
    }
 }
 
@@ -1090,6 +1096,15 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       props->requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT;
       /* VK_KHR_maintenance4 */
       props->maxBufferSize = props->maxMemoryAllocationSize;
+      /* VK_EXT_inline_uniform_block: each block is a UBO over set memory,
+       * so it counts against the uniform buffers too. The update-after-bind
+       * limits must still meet the 1.3 minimums. */
+      props->maxInlineUniformBlockSize = 4096;
+      props->maxPerStageDescriptorInlineUniformBlocks = 16;
+      props->maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 16;
+      props->maxDescriptorSetInlineUniformBlocks = 16;
+      props->maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 16;
+      props->maxInlineUniformTotalSize = 16 * 4096;
    }
 
    snprintf(props->deviceName, sizeof(props->deviceName), "%s", name);

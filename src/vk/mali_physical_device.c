@@ -495,6 +495,10 @@ device_extensions_for_arch(uint32_t arch)
          ext.EXT_shader_subgroup_ballot = true;
          ext.EXT_shader_subgroup_vote = true;
          ext.KHR_shader_subgroup_rotate = true;
+         /* Milestone 11 batch B2: small and 64-bit types. */
+         ext.KHR_8bit_storage = true;
+         ext.KHR_16bit_storage = true;
+         ext.KHR_shader_float16_int8 = true;
    }
    /* Midgard offers an extension once its milestone has proven it. */
    if (arch == 5) {
@@ -773,6 +777,18 @@ get_features(struct vk_features *f, uint32_t arch)
       /* Milestone 11 batch B1: rotate lowers to shuffle (bifrost_nir.c). */
       f->shaderSubgroupRotate = true;
       f->shaderSubgroupRotateClustered = true;
+      /* Milestone 11 batch B2: Bifrost loads and stores 8 and 16 bits and
+       * has 16-bit ALU lanes; int64 is lowered (nir_lower_int64). */
+      f->storageBuffer16BitAccess = true;
+      f->uniformAndStorageBuffer16BitAccess = true;
+      f->storagePushConstant16 = true;
+      f->storageInputOutput16 = true;
+      f->storageBuffer8BitAccess = true;
+      f->uniformAndStorageBuffer8BitAccess = true;
+      f->storagePushConstant8 = true;
+      f->shaderInt8 = true;
+      f->shaderFloat16 = true;
+      f->shaderInt64 = true;
       /* Vulkan 1.3 batch 2: kraid takes demote; scoped barriers. */
       f->shaderDemoteToHelperInvocation = true;
       f->vulkanMemoryModel = true;

@@ -142,6 +142,17 @@ dispatch_copy(struct mali_cmd_buffer *cmd, const struct copy_surface *src, int s
    if (!w_blocks || !h_blocks || !layers)
       return;
    const unsigned bytes = src->block_bytes;
+   /* RGB8, RGB16, RGB32 (3, 6, 12 bytes): their images are linear
+    * (choose_modifier), so the copy is one of the block's largest
+    * power-of-two part over rows that many elements per block wide. */
+   if (!util_is_power_of_two_nonzero(bytes) && src->tile_shift == 0 && dst->tile_shift == 0 &&
+       bytes <= 16) {
+      const unsigned elem = bytes & -bytes, k = bytes / elem;
+      struct copy_surface s2 = *src, d2 = *dst;
+      s2.block_bytes = d2.block_bytes = elem;
+      dispatch_copy(cmd, &s2, sx * k, sy, &d2, dx * k, dy, w_blocks * k, h_blocks, layers);
+      return;
+   }
    if (!util_is_power_of_two_nonzero(bytes) || bytes > 16) {
       vk_logw(VK_LOG_OBJS(cmd), "malisx2: copies of %u-byte blocks are not supported", bytes);
       return;

@@ -189,6 +189,9 @@ v7_can_use_afbc(const struct mali_image *image, const enum pipe_format *formats,
  * - linear for a compressed image that may be viewed with an uncompressed
  *   format (BLOCK_TEXEL_VIEW_COMPATIBLE): u-interleaving differs between
  *   the two;
+ * - linear when a plane's texel block is not a power of two bytes (RGB8,
+ *   RGB16, RGB32): u-interleaving has no such blocks (pan_mod.c), and render
+ *   target writeback into them misplaces texels;
  * - 16x16 u-interleaved otherwise.
  */
 static uint64_t
@@ -210,6 +213,10 @@ choose_modifier(const struct mali_image *image, const enum pipe_format *formats,
    if (vk_format_is_compressed(image->vk.format) &&
        (image->vk.create_flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT))
       return DRM_FORMAT_MOD_LINEAR;
+   for (unsigned i = 0; i < image->plane_count; i++) {
+      if (!util_is_power_of_two_nonzero(util_format_get_blocksize(formats[i])))
+         return DRM_FORMAT_MOD_LINEAR;
+   }
    return DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED;
 }
 

@@ -659,7 +659,8 @@ get_features(struct vk_features *f, uint32_t arch)
       .tessellationShader = false,
       .sampleRateShading = true,
       .dualSrcBlend = dual_src_blend_for_arch(arch),
-      .logicOp = false,
+      /* Milestone 11 batch B4: logic ops run in the blend shader. */
+      .logicOp = arch == 7,
       /* v7 only: the job manager's indirect draws (mali_jm_indirect_v7.c);
        * v9 and v11 have none yet. */
       .multiDrawIndirect = arch == 7,
@@ -677,7 +678,8 @@ get_features(struct vk_features *f, uint32_t arch)
       .shaderClipDistance = arch == 7 || arch == 11,
       .fillModeNonSolid = false,
       .depthBounds = false,
-      .wideLines = false,
+      /* Milestone 11 batch B4: the v7 primitive size is an fp32. */
+      .wideLines = arch == 7,
       .largePoints = true,
       .alphaToOne = false,
       .multiViewport = false,
@@ -1003,9 +1005,9 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       .maxCombinedClipAndCullDistances = 0,
       .discreteQueuePriorities = 2,
       .pointSizeRange = { 1.0f, 1024.0f },
-      .lineWidthRange = { 1.0f, 1.0f },
+      .lineWidthRange = { 1.0f, pdev->arch == 7 ? 255.0f : 1.0f },
       .pointSizeGranularity = 0.0625f,
-      .lineWidthGranularity = 0.0f,
+      .lineWidthGranularity = pdev->arch == 7 ? 0.0625f : 0.0f,
       .strictLines = true,
       .standardSampleLocations = true,
       .optimalBufferCopyOffsetAlignment = 64,

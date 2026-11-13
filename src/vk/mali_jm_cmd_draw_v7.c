@@ -869,6 +869,17 @@ emit_attributes(struct mali_cmd_buffer *cmd, const struct mali_graphics_pipeline
       if ((vi->bindings_valid & BITFIELD_BIT(b)) && d->vb[b].addr) {
          emit_attrib_buf(&vi->bindings[b], strides[b], d->vb[b].addr, d->vb[b].size,
                          di->instance_count, dd->padded_count, &bdescs[2 * b]);
+#if PAN_ARCH == 7
+      } else if ((vi->bindings_valid & BITFIELD_BIT(b)) && mali_v7_null_zero(cmd->dev)) {
+         /* A null buffer (nullDescriptor): empty, on the zero page (address
+          * 0 faults). */
+         pan_pack(&bdescs[2 * b], ATTRIBUTE_BUFFER, cfg) {
+            cfg.type = MALI_ATTRIBUTE_TYPE_1D;
+            cfg.pointer = mali_v7_null_zero(cmd->dev);
+            cfg.size = 0;
+         }
+         memset(&bdescs[2 * b + 1], 0, sizeof(bdescs[0]));
+#endif
       } else {
          memset(&bdescs[2 * b], 0, 2 * sizeof(bdescs[0]));
       }
@@ -1047,6 +1058,39 @@ build_fs_rsd(struct mali_cmd_buffer *cmd, const struct mali_graphics_pipeline *p
  * The draw's state (mali_cmd_state.h, "A draw's state"), v7 shape: the
  * shared step 1, then each dirty group's descriptors into the template.
  */
+#if PAN_ARCH == 7
+/* The robustBufferAccess2 vertex input table (struct mali_v7_vi_robust) of
+ * the bound vertex input state and buffers; 0 when out of memory. */
+static uint64_t
+emit_vi_robust(struct mali_cmd_buffer *cmd)
+{
+   const struct mali_gfx_draw_state *d = &cmd->gfx.draw;
+   const struct vk_vertex_input_state *vi = d->vi;
+   struct mali_ptr m = mali_cmd_alloc(cmd, MALI_MAX_VS_ATTRIBS * sizeof(struct mali_v7_vi_robust), 16);
+   if (!m.cpu)
+      return 0;
+   struct mali_v7_vi_robust e[MALI_MAX_VS_ATTRIBS];
+   for (unsigned l = 0; l < MALI_MAX_VS_ATTRIBS; l++) {
+      e[l] = (struct mali_v7_vi_robust){.limit = UINT32_MAX, .divisor = ~0u};
+      if (!(vi->attributes_valid & BITFIELD_BIT(l)))
+         continue;
+      const struct vk_vertex_attribute_state *a = &vi->attributes[l];
+      const struct vk_vertex_binding_state *bs = &vi->bindings[a->binding];
+      const enum pipe_format pf = vk_format_to_pipe_format(a->format);
+      const uint64_t size = d->vb[a->binding].addr ? d->vb[a->binding].size : 0;
+      const uint64_t need = (uint64_t)a->offset + util_format_get_blocksize(pf);
+      const uint32_t stride = d->vi_strides[a->binding];
+      uint64_t n = size < need ? 0 : stride ? (size - need) / stride + 1 : UINT32_MAX;
+      e[l].limit = (uint32_t)MIN2(n, UINT32_MAX);
+      e[l].alpha_one = !util_format_has_alpha(pf);
+      if (bs->input_rate == VK_VERTEX_INPUT_RATE_INSTANCE)
+         e[l].divisor = bs->divisor;
+   }
+   memcpy(m.cpu, e, sizeof(e));
+   return m.gpu;
+}
+#endif
+
 static bool
 prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struct draw_data *dd)
 {
@@ -1157,12 +1201,24 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
       d->fs_sets_dirty = 0;
    }
 
+#if PAN_ARCH == 7
+   /* robustBufferAccess2 vertex inputs: a table of this draw's buffers. */
+   const bool vi_robust =
+      BITSET_TEST(p->vs->fau.used_sysvals,
+                  offsetof(struct mali_graphics_sysvals, vi_robust) / MALI_FAU_WORD_SIZE);
+   if (vi_robust)
+      d->dirty |= MALI_GFX_DIRTY_VS_FAU;
+#endif
    struct mali_graphics_sysvals sv;
    if (d->dirty & (MALI_GFX_DIRTY_VS_FAU | MALI_GFX_DIRTY_FS_FAU)) {
       mali_gfx_fill_sysvals(cmd, &sv);
       sv.vs.raw_vertex_offset = dd->raw_vertex_offset;
    }
    if (d->dirty & MALI_GFX_DIRTY_VS_FAU) {
+#if PAN_ARCH == 7
+      if (vi_robust && !(sv.vi_robust = emit_vi_robust(cmd)))
+         return false;
+#endif
       /* The stage's set addresses and constant data (the v7_desc words
        * take the place of fs.blend_descs, which v7 shaders never read). */
       mali_v7_desc_sysvals(&t->vs_tab, p->vs, sv.v7_desc.sets);

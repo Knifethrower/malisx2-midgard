@@ -174,6 +174,15 @@ stage_init(struct mali_device *dev, VkPipelineCreateFlags2KHR flags,
    st->info = info;
    vk_pipeline_robustness_state_fill(&dev->vk.robustness_state, &st->rs,
                                      pipeline_pNext, info->pNext);
+   /* A null storage buffer reads 0 through the bounds checks. */
+   if (dev->vk.enabled_features.nullDescriptor &&
+       st->rs.storage_buffers == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT)
+      st->rs.storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+   /* v7: storage images always (a null one too): out-of-bounds attribute
+    * image stores are not dropped by the hardware. */
+   if (mali_device_physical(dev)->arch == 7 &&
+       st->rs.images == VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT)
+      st->rs.images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_EXT;
    vk_pipeline_hash_shader_stage(flags, info, &st->rs, st->stage_hash);
 }
 

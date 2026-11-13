@@ -70,6 +70,10 @@ struct mali_descriptor_set {
     * set does when own_layout_ref is set. */
    const struct mali_descriptor_set_layout *layout;
    bool own_layout_ref;
+   /* v7: the device's null Texture descriptor (mali_device::v7_null_tex)
+    * and its zero page (MALI_V7_NULL_ZERO_OFFSET), 0 elsewhere. */
+   const uint32_t *null_tex;
+   uint64_t null_zero;
 
    /* The set's slots: layout->desc_count descriptors. Both 0/NULL for a
     * layout without slots (dynamic buffers only, or empty). */

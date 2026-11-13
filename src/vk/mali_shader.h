@@ -137,7 +137,18 @@ struct mali_graphics_sysvals {
       } v7_desc;
    };
    struct mali_input_attachment_info iam[MALI_INPUT_ATTACHMENT_MAP_SIZE];
+   /* v7 robustBufferAccess2 vertex inputs: the draw's bounds table, one
+    * struct mali_v7_vi_robust per attribute location (mali_shader.c
+    * lower_vi_robust2). */
+   mali_aligned_u64 vi_robust;
 } __attribute__((aligned(8)));
+
+struct mali_v7_vi_robust {
+   uint32_t limit;     /* attribute indices below this are in bounds */
+   uint32_t alpha_one; /* out of bounds: w is 1 (no alpha in the format) */
+   uint32_t divisor;   /* instance rate: the divisor; vertex rate: ~0 */
+   uint32_t pad;
+};
 
 static_assert(sizeof(((struct mali_graphics_sysvals *)NULL)->v7_desc) ==
                  sizeof(((struct mali_graphics_sysvals *)NULL)->fs),

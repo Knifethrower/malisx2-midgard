@@ -258,6 +258,10 @@ struct mali_device {
     * draws gets (mali_jm_indirect_v7.c), 0 until the first; doubled after
     * a heap ran out. */
    uint32_t v7_indirect_heap_size;
+   /* v7 nullDescriptor: the Texture descriptor a null sampled image's
+    * slot gets (mali_v7_null_texture_init), and its surfaces' memory. */
+   uint32_t v7_null_tex[8];
+   struct mali_bo_ref v7_null_mem;
    /* Internal fragment shaders (mali_cmd_meta_gfx.c), by key. */
    void *meta_gfx;
    /* Blend shaders (mali_blend.c), by key. Under meta_lock. */
@@ -362,6 +366,19 @@ extern const struct vk_sync_type mali_v11_sync_type;
  * wrapped around it (mali_sync.c); the physical device picks by arch. */
 const struct vk_sync_type *const *mali_v5_sync_types(void);
 const struct vk_sync_type *const *mali_v7_sync_types(void);
+
+/* v7 nullDescriptor: dev->v7_null_tex, a 1x1 R8 Texture reading (0,0,0,0)
+ * (swizzle 0000) with eight surfaces on a zeroed page, marked by word 0
+ * bit 8 (Sample corner position, which no view sets) for the descriptor
+ * queries. */
+#define MALI_V7_NULL_TEX_MARK (1u << 8)
+/* 256 zero bytes in v7_null_mem (64-byte aligned), behind the surfaces: what
+ * null uniform, texel and vertex buffers point at. */
+#define MALI_V7_NULL_ZERO_OFFSET 128
+VkResult mali_v7_null_texture_init(struct mali_device *dev);
+#define mali_v7_null_zero(dev)                                                 \
+   ((dev)->v7_null_mem.gpu_va ? (dev)->v7_null_mem.gpu_va + MALI_V7_NULL_ZERO_OFFSET : 0)
+
 const struct vk_sync_type *const *mali_v9_sync_types(void);
 const struct vk_sync_type *const *mali_v11_sync_types(void);
 /* The same without sync-file import/export, for kernels without sync files. */

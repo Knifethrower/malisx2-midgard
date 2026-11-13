@@ -716,6 +716,45 @@ MALI_PER_ARCH(image_view_init_descs)(struct mali_device *dev, struct mali_image_
    return VK_SUCCESS;
 }
 
+#if PAN_ARCH == 7
+VkResult
+mali_v7_null_texture_init(struct mali_device *dev)
+{
+   /* Eight Surface With Stride entries (cube faces, layers and samples a
+    * shader may name), then 256 zero bytes they all point at. */
+   enum { SURFACES = 8, ZERO = 256 };
+   static_assert(SURFACES * PLANE_DESC_SIZE == MALI_V7_NULL_ZERO_OFFSET, "zero page offset");
+   if (mali_bo_pool_alloc(&dev->desc_pool, SURFACES * PLANE_DESC_SIZE + ZERO, 64,
+                          &dev->v7_null_mem) != MALI_KBASE_SUCCESS)
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   uint8_t *cpu = dev->v7_null_mem.cpu;
+   const uint64_t gpu = dev->v7_null_mem.gpu_va;
+   const uint64_t zero = gpu + SURFACES * PLANE_DESC_SIZE;
+   memset(cpu, 0, SURFACES * PLANE_DESC_SIZE + ZERO);
+   for (unsigned i = 0; i < SURFACES; i++) {
+      pan_cast_and_pack(cpu + i * PLANE_DESC_SIZE, SURFACE_WITH_STRIDE, cfg) {
+         cfg.pointer = zero;
+         cfg.row_stride = 64;
+         cfg.surface_stride = 64;
+      }
+   }
+   pan_cast_and_pack(dev->v7_null_tex, TEXTURE, cfg) {
+      cfg.dimension = MALI_TEXTURE_DIMENSION_2D;
+      cfg.format = GENX(pan_format_from_pipe_format)(PIPE_FORMAT_R8_UNORM)->hw;
+      cfg.width = 1;
+      cfg.height = 1;
+      cfg.swizzle = PIPE_SWIZZLE_0 | (PIPE_SWIZZLE_0 << 3) | (PIPE_SWIZZLE_0 << 6) |
+                    (PIPE_SWIZZLE_0 << 9);
+      cfg.texel_ordering = MALI_TEXTURE_LAYOUT_LINEAR;
+      cfg.levels = 1;
+      cfg.array_size = 1;
+      cfg.surfaces = gpu;
+   }
+   dev->v7_null_tex[0] |= MALI_V7_NULL_TEX_MARK;
+   return VK_SUCCESS;
+}
+#endif
+
 void
 MALI_PER_ARCH(image_pack_plane_texture)(const struct mali_image *image, unsigned plane,
                                         enum pipe_format format, unsigned level,

@@ -249,6 +249,7 @@ device_destroy(struct mali_device *dev, const VkAllocationCallbacks *alloc)
    mali_device_keys_finish(dev);
    if (dev->kbase) {
       mali_event_pool_finish(dev);
+      mali_bo_pool_free(&dev->desc_pool, &dev->v7_null_mem);
       mali_bo_pool_finish(&dev->desc_pool);
       mali_bo_pool_finish(&dev->exec_pool);
    }
@@ -441,6 +442,8 @@ mali_CreateDevice(VkPhysicalDevice physicalDevice,
    } else if (pdev->arch == 7) {
       dev->vk.command_buffer_ops = &mali_v7_cmd_buffer_ops;
       result = mali_v7_device_init(dev);
+      if (result == VK_SUCCESS)
+         result = mali_v7_null_texture_init(dev);
    } else if (pdev->arch == 9) {
       dev->vk.command_buffer_ops = &mali_v9_cmd_buffer_ops;
       result = mali_v9_device_init(dev);

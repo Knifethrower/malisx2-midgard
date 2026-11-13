@@ -1726,6 +1726,46 @@ lower_nir(nir_shader *nir, const struct mali_shader_compile_info *info,
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 }
 
+#if PAN_ARCH == 7
+/* robustBufferAccess2 vertex inputs (struct mali_v7_vi_robust): an
+ * attribute read past its binding's range is (0, 0, 0, 0 or 1). */
+static bool
+lower_vi_robust2(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_input)
+      return false;
+   if (!nir_src_is_const(intr->src[0]))
+      return false;
+   const unsigned loc = nir_intrinsic_base(intr) + nir_src_as_uint(intr->src[0]);
+   if (loc >= MALI_MAX_VS_ATTRIBS)
+      return false;
+   b->cursor = nir_after_instr(&intr->instr);
+
+   nir_def *tab = load_sysval(b, graphics, 64, vi_robust);
+   nir_def *e = nir_load_global(b, 4, 32, nir_iadd_imm(b, tab, loc * 16), .align_mul = 16);
+   nir_def *limit = nir_channel(b, e, 0);
+   nir_def *div = nir_channel(b, e, 2);
+   nir_def *inst = nir_iadd(b, nir_load_base_instance(b),
+                            nir_bcsel(b, nir_ieq_imm(b, div, 0), nir_imm_int(b, 0),
+                                      nir_udiv(b, nir_load_instance_id(b), div)));
+   nir_def *idx = nir_bcsel(b, nir_ieq_imm(b, div, ~0), nir_load_vertex_id(b), inst);
+   nir_def *in_bounds = nir_ult(b, idx, limit);
+
+   const unsigned bits = intr->def.bit_size;
+   const bool is_float = nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr)) == nir_type_float;
+   nir_def *one = is_float ? nir_imm_floatN_t(b, 1.0, bits) : nir_imm_intN_t(b, 1, bits);
+   nir_def *w = nir_bcsel(b, nir_ine_imm(b, nir_channel(b, e, 1), 0), one, nir_imm_zero(b, 1, bits));
+   const unsigned first = nir_intrinsic_component(intr);
+   nir_def *comps[4];
+   for (unsigned i = 0; i < intr->def.num_components; i++)
+      comps[i] = first + i == 3 ? w : nir_imm_zero(b, 1, bits);
+   nir_def *oob = nir_vec(b, comps, intr->def.num_components);
+   nir_def *res = nir_bcsel(b, in_bounds, &intr->def, oob);
+   nir_def_rewrite_uses_after(&intr->def, res);
+   return true;
+}
+#endif
+
 static unsigned
 io_type_size(const struct glsl_type *type, bool bindless)
 {
@@ -2944,6 +2984,12 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
       }
       nir_assign_io_var_locations(nir, nir_var_shader_out);
       lower_nir_io(nir);
+#if PAN_ARCH == 7
+      if (!info->meta &&
+          info->rs->vertex_inputs == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT)
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_vi_robust2, nir_metadata_control_flow,
+                  NULL);
+#endif
       NIR_PASS(_, nir, nir_opt_constant_folding);
 
       pan_varying_collect_formats(&varying_layout, nir, inputs.arch);

@@ -40,6 +40,7 @@
  */
 
 #include "mali_shader.h"
+#include "mali_vk.h"   /* MALI_V7_NULL_TEX_MARK */
 
 #include <stdlib.h>
 
@@ -59,6 +60,8 @@ struct lower_desc_ctx {
    const struct mali_descriptor_set_layout *set_layouts[MALI_MAX_SETS];
    struct hash_table_u64 *ht;
    bool add_bounds_checks;
+   /* Texel buffer accesses checked against the view (buffer robustness). */
+   bool texel_buf_checks;
    nir_address_format ssbo_addr_format;
    uint32_t used_set_mask;
    bool needs_set_addrs;
@@ -360,6 +363,41 @@ load_resource_deref_desc(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_i
    return nir_load_global(b, num_components, bit_size, addr, .align_mul = align);
 }
 
+/* Elements of a texel buffer's attribute pair (stride, size); a null one
+ * (zeroed slot, nullDescriptor) has none. */
+static nir_def *
+buf_elems(nir_builder *b, nir_def *stride_size)
+{
+   nir_def *stride = nir_channel(b, stride_size, 0);
+   nir_def *is_null = nir_ieq_imm(b, stride, 0);
+   return nir_bcsel(b, is_null, nir_imm_int(b, 0),
+                    nir_udiv(b, nir_channel(b, stride_size, 1),
+                             nir_bcsel(b, is_null, nir_imm_int(b, 1), stride)));
+}
+
+#if PAN_ARCH == 7
+/* 0 for the null Texture (MALI_V7_NULL_TEX_MARK in word 0), else v. */
+static nir_def *
+zero_if_null_tex(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *deref, nir_def *v)
+{
+   nir_def *word0 = load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_TEXTURE, 0, 1, 32);
+   nir_def *is_null = nir_i2b(b, nir_iand_imm(b, word0, MALI_V7_NULL_TEX_MARK));
+   return nir_bcsel(b, is_null, nir_imm_zero(b, v->num_components, v->bit_size), v);
+}
+
+/* 0 for a null storage image: a zeroed attribute pair (its stride word
+ * holds the texel size). */
+static nir_def *
+zero_if_null_img(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *deref, nir_def *v)
+{
+   nir_def *word2 = load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_NONE, 8, 1, 32);
+   return nir_bcsel(b, nir_ieq_imm(b, word2, 0), nir_imm_zero(b, v->num_components, v->bit_size), v);
+}
+#else
+#define zero_if_null_tex(b, ctx, deref, v) (v)
+#define zero_if_null_img(b, ctx, deref, v) (v)
+#endif
+
 /* Texture descriptor fields (v7.xml): width and height at byte 4, array
  * size at byte 24 and depth at byte 28, all 16-bit minus one; levels
  * minus one in word 2 bits 16..20; log2 of the sample count in word 3
@@ -374,7 +412,7 @@ load_tex_size(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *deref
        * more is within maxTexelBufferElements. */
       nir_def *stride_size =
          load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_NONE, 8, 2, 32);
-      return nir_udiv(b, nir_channel(b, stride_size, 1), nir_channel(b, stride_size, 0));
+      return buf_elems(b, stride_size);
    }
 
 #if PAN_ARCH == 5
@@ -391,7 +429,7 @@ load_tex_size(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *deref
                     : nir_vec3(b, nir_channel(b, w_h, 0), nir_channel(b, w_h, 1),
                                depth_or_layers);
    sz = nir_pad_vector_imm_int(b, sz, 0, 4);
-   return nir_iadd_imm(b, nir_u2u32(b, sz), 1);
+   return zero_if_null_tex(b, ctx, deref, nir_iadd_imm(b, nir_u2u32(b, sz), 1));
 }
 
 static nir_def *
@@ -402,7 +440,8 @@ load_tex_levels(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *der
    return nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, word3, 24), 0xff), 1);
 #else
    nir_def *word2 = load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_TEXTURE, 8, 1, 32);
-   return nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, word2, 16), 0x1f), 1);
+   return zero_if_null_tex(b, ctx, deref,
+                           nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, word2, 16), 0x1f), 1));
 #endif
 }
 
@@ -414,7 +453,8 @@ load_tex_samples(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *de
    return nir_iadd_imm(b, nir_iand_imm(b, word1, 0xffff), 1);
 #else
    nir_def *word3 = load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_TEXTURE, 12, 1, 32);
-   return nir_ishl(b, nir_imm_int(b, 1), nir_iand_imm(b, nir_ushr_imm(b, word3, 13), 0x7));
+   return zero_if_null_tex(
+      b, ctx, deref, nir_ishl(b, nir_imm_int(b, 1), nir_iand_imm(b, nir_ushr_imm(b, word3, 13), 0x7)));
 #endif
 }
 
@@ -430,7 +470,7 @@ load_img_size(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *deref
       /* As a texel buffer's size in load_tex_size. */
       nir_def *stride_size =
          load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_NONE, 8, 2, 32);
-      return nir_udiv(b, nir_channel(b, stride_size, 1), nir_channel(b, stride_size, 0));
+      return buf_elems(b, stride_size);
    }
 
    nir_def *sz = load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_NONE, 18, 3, 16);
@@ -448,7 +488,7 @@ load_img_size(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *deref
        * multisampled array look like a 3D image. */
       sz = nir_vector_insert_imm(b, sz, nir_ushr(b, nir_channel(b, sz, 2), samples), 2);
    }
-   return sz;
+   return zero_if_null_img(b, ctx, deref, sz);
 }
 
 static nir_def *
@@ -456,12 +496,70 @@ load_img_samples(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *de
 {
    nir_def *samples = load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_NONE, 8, 1, 32);
    samples = nir_iand_imm(b, nir_ushr_imm(b, samples, 7), BITFIELD_MASK(3));
-   return nir_ishl(b, nir_imm_int(b, 1), samples);
+   return zero_if_null_img(b, ctx, deref, nir_ishl(b, nir_imm_int(b, 1), samples));
 }
+
+#if PAN_ARCH == 7
+/* A texel buffer access only when x is below the view's element count;
+ * otherwise a load gives (0, 0, 0, w), w = 1 for a format without alpha
+ * (the slot's spare word, mali_descriptor_set.c), and a store or atomic
+ * does nothing. instr is a texel fetch or an image intrinsic on a
+ * GLSL_SAMPLER_DIM_BUF deref, not yet lowered; the clone inside the if is
+ * returned (to be lowered by the caller). */
+static nir_instr *
+texel_buf_wrap(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *deref, nir_instr *instr,
+               nir_def *x, nir_def *def, nir_alu_type type)
+{
+   b->cursor = nir_before_instr(instr);
+   nir_def *ss = load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_NONE, 8, 2, 32);
+   nir_def *in = nir_ult(b, x, buf_elems(b, ss));
+   nir_def *oob = NULL;
+   if (def) {
+      nir_def *flag = load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_NONE, 24, 1, 32);
+      const unsigned bits = def->bit_size;
+      nir_def *one = nir_alu_type_get_base_type(type) == nir_type_float
+                        ? nir_imm_floatN_t(b, 1.0, bits)
+                        : nir_imm_intN_t(b, 1, bits);
+      nir_def *zero = nir_imm_zero(b, 1, bits);
+      nir_def *comps[4];
+      for (unsigned i = 0; i < def->num_components; i++)
+         comps[i] = i == 3 ? nir_bcsel(b, nir_ine_imm(b, flag, 0), one, zero) : zero;
+      oob = nir_vec(b, comps, def->num_components);
+   }
+   nir_instr *clone;
+   nir_push_if(b, in);
+   {
+      clone = nir_instr_clone(b->shader, instr);
+      nir_builder_instr_insert(b, clone);
+   }
+   nir_pop_if(b, NULL);
+   if (def) {
+      nir_def *res = clone->type == nir_instr_type_tex ? &nir_instr_as_tex(clone)->def
+                                                       : &nir_instr_as_intrinsic(clone)->def;
+      nir_def_rewrite_uses(def, nir_if_phi(b, res, oob));
+   }
+   nir_instr_remove(instr);
+   return clone;
+}
+#endif
 
 static bool
 lower_tex(nir_builder *b, nir_tex_instr *tex, struct lower_desc_ctx *ctx)
 {
+#if PAN_ARCH == 7
+   if (ctx->texel_buf_checks && tex->sampler_dim == GLSL_SAMPLER_DIM_BUF &&
+       tex->op == nir_texop_txf) {
+      const int t = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+      const int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      if (t >= 0 && c >= 0) {
+         nir_deref_instr *deref = nir_src_as_deref(tex->src[t].src);
+         b->cursor = nir_before_instr(&tex->instr);
+         nir_def *x = nir_channel(b, tex->src[c].src.ssa, 0);
+         tex = nir_instr_as_tex(
+            texel_buf_wrap(b, ctx, deref, &tex->instr, x, &tex->def, tex->dest_type));
+      }
+   }
+#endif
    bool progress = false;
 
    b->cursor = nir_before_instr(&tex->instr);
@@ -544,6 +642,15 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, struct lower_desc_ctx *ctx)
    int tex_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
    if (tex_src_idx >= 0) {
       nir_deref_instr *deref = nir_src_as_deref(tex->src[tex_src_idx].src);
+#if PAN_ARCH == 7
+      if (tex->op == nir_texop_lod) {
+         /* A null texture's level query is 0 (MALI_V7_NULL_TEX_MARK). */
+         b->cursor = nir_after_instr(&tex->instr);
+         nir_def *res = zero_if_null_tex(b, ctx, deref, &tex->def);
+         nir_def_rewrite_uses_after(&tex->def, res);
+         b->cursor = nir_before_instr(&tex->instr);
+      }
+#endif
       nir_tex_instr_remove_src(tex, tex_src_idx);
 
       uint32_t set, binding, index_imm, max_idx;
@@ -614,6 +721,23 @@ lower_img_intrinsic(nir_builder *b, nir_intrinsic_instr *intr, struct lower_desc
       return true;
    }
 
+#if PAN_ARCH == 7
+   if (ctx->texel_buf_checks && nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF &&
+       (intr->intrinsic == nir_intrinsic_image_deref_load ||
+        intr->intrinsic == nir_intrinsic_image_deref_store ||
+        intr->intrinsic == nir_intrinsic_image_deref_atomic ||
+        intr->intrinsic == nir_intrinsic_image_deref_atomic_swap)) {
+      nir_def *x = nir_channel(b, intr->src[1].ssa, 0);
+      const bool has_dest = nir_intrinsic_infos[intr->intrinsic].has_dest;
+      const nir_alu_type type = intr->intrinsic == nir_intrinsic_image_deref_load
+                                   ? nir_intrinsic_dest_type(intr)
+                                   : nir_type_uint;
+      intr = nir_instr_as_intrinsic(texel_buf_wrap(
+         b, ctx, deref, &intr->instr, x,
+         has_dest ? &intr->def : NULL, type));
+      b->cursor = nir_before_instr(&intr->instr);
+   }
+#endif
    nir_rewrite_image_intrinsic(intr, get_img_index(b, deref, ctx),
                                nir_image_intrinsic_type_default);
    return true;
@@ -833,6 +957,10 @@ mali_nir_lower_descriptors_v7(nir_shader *nir, const struct vk_pipeline_robustne
          rs->uniform_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
          rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
       .ssbo_addr_format = ssbo_addr_format,
+      .texel_buf_checks =
+         PAN_ARCH == 7 &&
+         (rs->storage_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
+          rs->uniform_buffers != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT),
    };
    bool progress = false;
 

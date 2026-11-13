@@ -104,8 +104,11 @@ MALI_PER_ARCH(CreateBufferView)(VkDevice _device, const VkBufferViewCreateInfo *
    struct {
       struct mali_attribute_buffer_packed buf;
       struct mali_attribute_packed attrib;
+      /* pad[0]: 1 when the format has no alpha (out-of-bounds reads give
+       * w = 1, mali_nir_lower_descriptors_v7.c texel_buf_wrap). */
       uint32_t pad[2];
    } desc = {0};
+   desc.pad[0] = !util_format_has_alpha(pfmt);
    static_assert(sizeof(desc) == MALI_DESCRIPTOR_SIZE, "one slot");
    pan_pack(&desc.buf, ATTRIBUTE_BUFFER, cfg) {
       cfg.type = MALI_ATTRIBUTE_TYPE_1D;
@@ -239,6 +242,10 @@ write_image(const struct mali_descriptor_set *set, const VkDescriptorImageInfo *
       write_slot(set, binding, elem, sub, view->storage_tex);
    else if (view && type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && view->has_tex)
       write_slot(set, binding, elem, sub, view->tex);
+#if PAN_ARCH == 7
+   else if (!view && type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && set->null_tex)
+      write_slot(set, binding, elem, sub, set->null_tex);
+#endif
    else
       write_null(set, binding, elem, sub);
 }
@@ -284,6 +291,15 @@ write_buffer(const struct mali_descriptor_set *set, const VkDescriptorBufferInfo
              uint32_t binding, uint32_t elem, VkDescriptorType type)
 {
    VK_FROM_HANDLE(mali_buffer, buffer, info->buffer);
+#if PAN_ARCH == 7
+   /* A null uniform buffer: one zero entry (address 0 faults). */
+   if (!buffer && type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && set->null_zero) {
+      struct mali_hw_desc desc;
+      pack_buffer(set->null_zero, 16, false, &desc);
+      write_slot(set, binding, elem, MALI_SUBDESC_NONE, &desc);
+      return;
+   }
+#endif
    if (!buffer) {
       write_null(set, binding, elem, MALI_SUBDESC_NONE);
       return;
@@ -318,10 +334,24 @@ write_buffer_view(const struct mali_descriptor_set *set, VkBufferView _view,
                   uint32_t binding, uint32_t elem)
 {
    VK_FROM_HANDLE(mali_buffer_view, view, _view);
-   if (view)
+   if (view) {
       write_slot(set, binding, elem, MALI_SUBDESC_NONE, &view->desc);
-   else
+#if PAN_ARCH == 7
+   } else if (set->null_zero) {
+      /* A null texel buffer: an empty attribute buffer on the zero page,
+       * stride 0 (buf_elems' null mark). */
+      uint32_t desc[8] = {0};
+      pan_cast_and_pack(desc, ATTRIBUTE_BUFFER, cfg) {
+         cfg.type = MALI_ATTRIBUTE_TYPE_1D;
+         cfg.pointer = set->null_zero;
+         cfg.stride = 0;
+         cfg.size = 0;
+      }
+      write_slot(set, binding, elem, MALI_SUBDESC_NONE, desc);
+#endif
+   } else {
       write_null(set, binding, elem, MALI_SUBDESC_NONE);
+   }
 }
 
 /* Inline uniform block bytes start in the binding's second slot; the first
@@ -773,6 +803,8 @@ pool_alloc_set(struct mali_device *dev, struct mali_descriptor_pool *pool,
       vk_descriptor_set_layout_ref(&layout->vk);
    set->pool = pool;
    set->layout = layout;
+   set->null_tex = dev->v7_null_tex;
+   set->null_zero = dev->v7_null_mem.gpu_va ? dev->v7_null_mem.gpu_va + MALI_V7_NULL_ZERO_OFFSET : 0;
    set->gpu = gpu;
    set->cpu = gpu ? (uint8_t *)pool->bo.cpu + (gpu - pool->bo.gpu_va) : NULL;
    init_fixed_slots(set);

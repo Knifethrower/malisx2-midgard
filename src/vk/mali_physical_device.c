@@ -514,6 +514,13 @@ device_extensions_for_arch(uint32_t arch)
          ext.EXT_vertex_attribute_divisor = true;
          ext.EXT_non_seamless_cube_map = true;
          ext.KHR_shader_draw_parameters = true;
+         /* Milestone 11 batch A2b. */
+         ext.EXT_pipeline_robustness = true;
+         ext.EXT_border_color_swizzle = true;
+         ext.EXT_image_2d_view_of_3d = true;
+         ext.EXT_4444_formats = true;
+         ext.EXT_robustness2 = true;
+         ext.KHR_robustness2 = true;
    }
    /* Midgard offers an extension once its milestone has proven it. */
    if (arch == 5) {
@@ -823,6 +830,16 @@ get_features(struct vk_features *f, uint32_t arch)
       f->vertexAttributeInstanceRateZeroDivisor = true;
       f->nonSeamlessCubeMap = true;
       f->shaderDrawParameters = true;
+      /* Milestone 11 batch A2b. */
+      f->pipelineRobustness = true;
+      f->borderColorSwizzle = true;
+      f->borderColorSwizzleFromImage = true;
+      f->image2DViewOf3D = true;
+      f->sampler2DViewOf3D = true;
+      f->formatA4R4G4B4 = true;
+      f->formatA4B4G4R4 = true;
+      f->robustBufferAccess2 = true;
+      f->nullDescriptor = true;
       /* Vulkan 1.3 batch 2: kraid takes demote; scoped barriers. */
       f->shaderDemoteToHelperInvocation = true;
       f->vulkanMemoryModel = true;
@@ -1218,6 +1235,17 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       /* firstInstance * stride + the divided local instance index
        * (the Attribute offset, mali_jm_cmd_draw_v7.c). */
       props->supportsNonZeroFirstInstance = true;
+      /* Milestone 11 batch A2b: what a pipeline gets without robustness. */
+      props->defaultRobustnessStorageBuffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+      props->defaultRobustnessUniformBuffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+      props->defaultRobustnessVertexInputs =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+      props->defaultRobustnessImages = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_ROBUST_IMAGE_ACCESS_EXT;
+      /* robustness2: SSBO ranges are exact to the byte (checked per
+       * 32-bit access), UBO ranges are 16-byte entries. */
+      props->robustStorageBufferAccessSizeAlignment = 4;
+      props->robustUniformBufferAccessSizeAlignment = 16;
    }
 
    if (p->arch_major == 5 || p->arch_major == 7) {

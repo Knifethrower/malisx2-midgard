@@ -128,7 +128,8 @@ table_entry_size(unsigned t)
  * the null buffer, whose sink address does not fit the descriptor) reads
  * as one zero entry. */
 static void
-pack_dyn_ubos(const struct mali_shader *s, const struct mali_desc_state *desc, void *dst)
+pack_dyn_ubos(const struct mali_shader *s, const struct mali_desc_state *desc, uint64_t zero,
+              void *dst)
 {
    const uint32_t dyn_ubo_count = s->v7.dyn_ubo_count;
    const uint32_t *dyn_ubo_map = s->desc.dyn_bufs.map;
@@ -140,6 +141,9 @@ pack_dyn_ubos(const struct mali_shader *s, const struct mali_desc_state *desc, v
       uint64_t addr = 0, range = 0;
       if (!dyn_buf(desc, dyn_ubo_map[i], &addr, &range) || (addr >> 56))
          addr = range = 0;
+      /* Address 0 faults: the zero page (one zero entry). */
+      if (!addr)
+         addr = zero;
       pan_pack(&dyn[i], UNIFORM_BUFFER, cfg) {
          cfg.pointer = addr;
          cfg.entries = mali_v7_ubo_entries(range);
@@ -221,7 +225,7 @@ mali_v7_desc_refresh(struct mali_cmd_buffer *cmd, const struct mali_shader *s,
          mali_cmd_alloc(cmd, (uint64_t)dyn_ubo_count * pan_size(UNIFORM_BUFFER), 64);
       if (!p.cpu)
          return false;
-      pack_dyn_ubos(s, desc, p.cpu);
+      pack_dyn_ubos(s, desc, mali_v7_null_zero(cmd->dev), p.cpu);
       ubo = p.gpu;
    }
    uint64_t dyn_ssbos = t->dyn_ssbos;
@@ -286,7 +290,7 @@ mali_v7_desc_prepare(struct mali_cmd_buffer *cmd, const struct mali_shader *s,
 
       /* The dynamic uniform buffers behind the regular ones. */
       if (t == MALI_V7_DESC_TABLE_UBO && dyn_ubo_count)
-         pack_dyn_ubos(s, desc, (uint8_t *)p.cpu + (uint64_t)regular * entry);
+         pack_dyn_ubos(s, desc, mali_v7_null_zero(cmd->dev), (uint8_t *)p.cpu + (uint64_t)regular * entry);
 
       if (t == MALI_V7_DESC_TABLE_IMG) {
          memset((uint8_t *)p.cpu + (uint64_t)count * entry, 0, tail);

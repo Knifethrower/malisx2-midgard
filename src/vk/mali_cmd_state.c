@@ -450,6 +450,9 @@ push_begin(struct mali_cmd_buffer *cmd, struct mali_desc_state *st, unsigned sha
       set->gpu = 0;
    }
    set->layout = layout;
+   set->null_tex = cmd->dev->v7_null_tex;
+   set->null_zero = cmd->dev->v7_null_mem.gpu_va
+                       ? cmd->dev->v7_null_mem.gpu_va + MALI_V7_NULL_ZERO_OFFSET : 0;
    st->sets[idx] = set;
    MALI_PER_ARCH(descriptor_set_init_fixed_slots)(set);
    return true;

@@ -2016,6 +2016,7 @@ draw_indirect(VkCommandBuffer commandBuffer, VkBuffer _buffer, VkDeviceSize offs
          .count = 1,
          .instance_count = 1,
          .indexed = indexed,
+         .draw_id = i,
          .indirect = addr + (uint64_t)i * stride,
       };
       draw(cmd, &di);

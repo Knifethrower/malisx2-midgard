@@ -423,6 +423,7 @@ mali_gfx_fill_sysvals(struct mali_cmd_buffer *cmd, struct mali_graphics_sysvals 
    sv->vs.base_instance = d->base_instance;
    sv->vs.noperspective_varyings = p->bind.noperspective;
    sv->mv.view_index = d->view_index;
+   sv->mv.draw_id = d->draw_id;
 #if PAN_ARCH >= 9
    /* On v7 these words are v7_desc.sets, which the v7 draw fills: BLEND
     * reads the Blend descriptors from the blend FAU slots (mali_shader.h). */
@@ -1038,6 +1039,7 @@ struct mali_draw_info {
    int32_t vertex_offset;      /* firstVertex or vertexOffset */
    uint32_t first_instance;
    bool indexed;
+   uint32_t draw_id;           /* DrawIndex: the multi-draw indirect index */
    /* v7: the VkDraw(Indexed)IndirectCommand's address; the counts above
     * are then placeholders (mali_jm_cmd_draw_v7.c). */
    uint64_t indirect;
@@ -1192,8 +1194,11 @@ mali_gfx_update_dirty(struct mali_cmd_buffer *cmd, const struct mali_draw_info *
       if (bd->vs_base_instance)
          d->dirty |= MALI_GFX_DIRTY_VS_FAU;
    }
+   if (d->draw_id != di->draw_id)
+      d->dirty |= MALI_GFX_DIRTY_VS_FAU;
    d->first_vertex = di->vertex_offset;
    d->base_instance = di->first_instance;
+   d->draw_id = di->draw_id;
 
    /* Descriptor sets bound since a stage's table was built. */
    if (d->vs_sets_dirty & bd->vs_sets)

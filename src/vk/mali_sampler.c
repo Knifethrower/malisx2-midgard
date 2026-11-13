@@ -122,7 +122,8 @@ pack_sampler(const struct mali_sampler *sampler, const VkSamplerCreateInfo *info
       cfg.wrap_mode_r = info->unnormalizedCoordinates ?
                            MALI_WRAP_MODE_CLAMP_TO_EDGE :
                            wrap_mode(info->addressModeW);
-      cfg.seamless_cube_map = true;
+      cfg.seamless_cube_map =
+         !(info->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT);
       cfg.compare_function = compare_func(info);
       cfg.border_color_r = border.uint32[0];
       cfg.border_color_g = border.uint32[1];

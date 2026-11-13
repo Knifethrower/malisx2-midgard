@@ -120,7 +120,8 @@ struct mali_graphics_sysvals {
     * (mali_jm_cmd_draw_v7.c), as panvk does before v10. */
    struct {
       uint32_t view_index;
-      uint32_t _pad;
+      /* v7: DrawIndex, the command's index in a multi-draw indirect. */
+      uint32_t draw_id;
    } mv;
    union {
       struct {

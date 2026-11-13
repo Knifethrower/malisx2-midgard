@@ -505,6 +505,15 @@ device_extensions_for_arch(uint32_t arch)
          ext.KHR_shader_float_controls2 = true;
          /* Milestone 11 batch B6: 64-bit atomics. */
          ext.KHR_shader_atomic_int64 = true;
+         /* Milestone 11 batch A2a: small features. */
+         ext.KHR_index_type_uint8 = true;
+         ext.EXT_index_type_uint8 = true;
+         ext.EXT_primitive_topology_list_restart = true;
+         ext.EXT_custom_border_color = true;
+         ext.KHR_vertex_attribute_divisor = true;
+         ext.EXT_vertex_attribute_divisor = true;
+         ext.EXT_non_seamless_cube_map = true;
+         ext.KHR_shader_draw_parameters = true;
    }
    /* Midgard offers an extension once its milestone has proven it. */
    if (arch == 5) {
@@ -805,6 +814,15 @@ get_features(struct vk_features *f, uint32_t arch)
       /* Milestone 11 batch B6: ATOM_C.i64, AXCHG.i64, ACMPXCHG.i64. */
       f->shaderBufferInt64Atomics = true;
       f->shaderSharedInt64Atomics = true;
+      /* Milestone 11 batch A2a. */
+      f->indexTypeUint8 = true;
+      f->primitiveTopologyListRestart = true;
+      f->customBorderColors = true;
+      f->customBorderColorWithoutFormat = true;
+      f->vertexAttributeInstanceRateDivisor = true;
+      f->vertexAttributeInstanceRateZeroDivisor = true;
+      f->nonSeamlessCubeMap = true;
+      f->shaderDrawParameters = true;
       /* Vulkan 1.3 batch 2: kraid takes demote; scoped barriers. */
       f->shaderDemoteToHelperInvocation = true;
       f->vulkanMemoryModel = true;
@@ -1194,6 +1212,12 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       props->shaderRoundingModeRTEFloat32 = true;
       props->shaderRoundingModeRTZFloat16 = true;
       props->shaderRoundingModeRTZFloat32 = true;
+      /* Milestone 11 batch A2a. */
+      props->maxCustomBorderColorSamplers = 4000;
+      props->maxVertexAttribDivisor = UINT32_MAX;
+      /* firstInstance * stride + the divided local instance index
+       * (the Attribute offset, mali_jm_cmd_draw_v7.c). */
+      props->supportsNonZeroFirstInstance = true;
    }
 
    if (p->arch_major == 5 || p->arch_major == 7) {

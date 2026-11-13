@@ -168,6 +168,14 @@ MALI_PER_ARCH(CmdBindIndexBuffer2KHR)(VkCommandBuffer commandBuffer, VkBuffer bu
    } else {
       d->ib.addr = 0;
       d->ib.size = 0;
+#if PAN_ARCH == 7
+      /* maintenance6: a null index buffer reads as zeros, the device's
+       * zero page (MALI_V7_NULL_ZERO_SIZE bytes). */
+      if (cmd->dev->v7_null_mem.gpu_va) {
+         d->ib.addr = mali_v7_null_zero(cmd->dev);
+         d->ib.size = MALI_V7_NULL_ZERO_SIZE;
+      }
+#endif
    }
 #if PAN_ARCH < 9
    /* v7 runs the vertex shader over the index range of an indexed draw,
@@ -192,6 +200,10 @@ MALI_PER_ARCH(CmdBindIndexBuffer2KHR)(VkCommandBuffer commandBuffer, VkBuffer bu
    cmd->jm.draw.ib_cpu = (ib_cpu_readable && mb->mem->bo.cpu)
                             ? (const uint8_t *)mb->mem->bo.cpu + mb->mem_offset + offset
                             : NULL;
+#if PAN_ARCH == 7
+   if (!buf && d->ib.addr)
+      cmd->jm.draw.ib_cpu = (const uint8_t *)cmd->dev->v7_null_mem.cpu + MALI_V7_NULL_ZERO_OFFSET;
+#endif
 #endif
    d->dirty |= MALI_GFX_DIRTY_INDEX;
 }

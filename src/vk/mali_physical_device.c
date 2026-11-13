@@ -521,6 +521,14 @@ device_extensions_for_arch(uint32_t arch)
          ext.EXT_4444_formats = true;
          ext.EXT_robustness2 = true;
          ext.KHR_robustness2 = true;
+         /* Milestone 11 batch A3. */
+         ext.KHR_load_store_op_none = true;
+         ext.EXT_load_store_op_none = true;
+         ext.KHR_shader_expect_assume = true;
+         ext.KHR_shader_subgroup_uniform_control_flow = true;
+         ext.KHR_pipeline_executable_properties = true;
+         ext.KHR_maintenance5 = true;
+         ext.KHR_maintenance6 = true;
    }
    /* Midgard offers an extension once its milestone has proven it. */
    if (arch == 5) {
@@ -840,6 +848,12 @@ get_features(struct vk_features *f, uint32_t arch)
       f->formatA4B4G4R4 = true;
       f->robustBufferAccess2 = true;
       f->nullDescriptor = true;
+      /* Milestone 11 batch A3. */
+      f->shaderExpectAssume = true;
+      f->shaderSubgroupUniformControlFlow = true;
+      f->pipelineExecutableInfo = true;
+      f->maintenance5 = true;
+      f->maintenance6 = true;
       /* Vulkan 1.3 batch 2: kraid takes demote; scoped barriers. */
       f->shaderDemoteToHelperInvocation = true;
       f->vulkanMemoryModel = true;
@@ -1246,6 +1260,17 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
        * 32-bit access), UBO ranges are 16-byte entries. */
       props->robustStorageBufferAccessSizeAlignment = 4;
       props->robustUniformBufferAccessSizeAlignment = 16;
+      /* Milestone 11 batch A3: maintenance5 and 6 (panvk's values, apart
+       * from the two left false here: neither is tested on v7). */
+      props->earlyFragmentMultisampleCoverageAfterSampleCounting = true;
+      props->earlyFragmentSampleMaskTestBeforeSampleCounting = true;
+      props->depthStencilSwizzleOneSupport = false;
+      props->polygonModePointSize = false;
+      props->nonStrictSinglePixelWideLinesUseParallelogram = false;
+      props->nonStrictWideLinesUseParallelogram = false;
+      props->blockTexelViewCompatibleMultipleLayers = false;
+      props->maxCombinedImageSamplerDescriptorCount = 1;
+      props->fragmentShadingRateClampCombinerInputs = false;
    }
 
    if (p->arch_major == 5 || p->arch_major == 7) {

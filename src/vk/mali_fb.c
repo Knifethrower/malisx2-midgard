@@ -1412,6 +1412,9 @@ att_load(VkAttachmentLoadOp op)
    switch (op) {
    case VK_ATTACHMENT_LOAD_OP_LOAD: return MALI_ATT_LOAD_LOAD;
    case VK_ATTACHMENT_LOAD_OP_CLEAR: return MALI_ATT_LOAD_CLEAR;
+   /* Not accessed: the contents must survive, so the tile starts from
+    * them (a STORE_OP_NONE then writes nothing back, att_store). */
+   case VK_ATTACHMENT_LOAD_OP_NONE_KHR: return MALI_ATT_LOAD_LOAD;
    default: return MALI_ATT_LOAD_DONT_CARE;
    }
 }

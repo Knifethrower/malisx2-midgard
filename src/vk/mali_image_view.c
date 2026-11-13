@@ -721,8 +721,8 @@ VkResult
 mali_v7_null_texture_init(struct mali_device *dev)
 {
    /* Eight Surface With Stride entries (cube faces, layers and samples a
-    * shader may name), then 256 zero bytes they all point at. */
-   enum { SURFACES = 8, ZERO = 256 };
+    * shader may name), then the zero bytes they all point at. */
+   enum { SURFACES = 8, ZERO = MALI_V7_NULL_ZERO_SIZE };
    static_assert(SURFACES * PLANE_DESC_SIZE == MALI_V7_NULL_ZERO_OFFSET, "zero page offset");
    if (mali_bo_pool_alloc(&dev->desc_pool, SURFACES * PLANE_DESC_SIZE + ZERO, 64,
                           &dev->v7_null_mem) != MALI_KBASE_SUCCESS)

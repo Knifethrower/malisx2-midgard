@@ -372,9 +372,11 @@ const struct vk_sync_type *const *mali_v7_sync_types(void);
  * bit 8 (Sample corner position, which no view sets) for the descriptor
  * queries. */
 #define MALI_V7_NULL_TEX_MARK (1u << 8)
-/* 256 zero bytes in v7_null_mem (64-byte aligned), behind the surfaces: what
- * null uniform, texel and vertex buffers point at. */
+/* MALI_V7_NULL_ZERO_SIZE zero bytes in v7_null_mem (64-byte aligned), behind
+ * the surfaces: what null uniform, texel, vertex and index buffers point
+ * at. */
 #define MALI_V7_NULL_ZERO_OFFSET 128
+#define MALI_V7_NULL_ZERO_SIZE 4096
 VkResult mali_v7_null_texture_init(struct mali_device *dev);
 #define mali_v7_null_zero(dev)                                                 \
    ((dev)->v7_null_mem.gpu_va ? (dev)->v7_null_mem.gpu_va + MALI_V7_NULL_ZERO_OFFSET : 0)

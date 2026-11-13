@@ -499,6 +499,10 @@ device_extensions_for_arch(uint32_t arch)
          ext.KHR_8bit_storage = true;
          ext.KHR_16bit_storage = true;
          ext.KHR_shader_float16_int8 = true;
+         /* Milestone 11 batch B3: layouts, pointers, float controls. */
+         ext.EXT_scalar_block_layout = true;
+         ext.KHR_variable_pointers = true;
+         ext.KHR_shader_float_controls2 = true;
    }
    /* Midgard offers an extension once its milestone has proven it. */
    if (arch == 5) {
@@ -789,6 +793,11 @@ get_features(struct vk_features *f, uint32_t arch)
       f->shaderInt8 = true;
       f->shaderFloat16 = true;
       f->shaderInt64 = true;
+      /* Milestone 11 batch B3: SSBOs are 64-bit global addresses on v7. */
+      f->scalarBlockLayout = true;
+      f->variablePointersStorageBuffer = true;
+      f->variablePointers = true;
+      f->shaderFloatControls2 = true;
       /* Vulkan 1.3 batch 2: kraid takes demote; scoped barriers. */
       f->shaderDemoteToHelperInvocation = true;
       f->vulkanMemoryModel = true;
@@ -1163,6 +1172,21 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
          VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
          VK_SUBGROUP_FEATURE_CLUSTERED_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT |
          VK_SUBGROUP_FEATURE_ROTATE_BIT | VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT;
+      /* Milestone 11 batch B3: float controls. kraid takes the rounding and
+       * fp32 flush modes per shader; the descriptor's flush-to-zero mode
+       * follows the shader (ftz_mode, mali_shader.c). No fp64. */
+      props->denormBehaviorIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
+      props->roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL;
+      props->shaderSignedZeroInfNanPreserveFloat16 = true;
+      props->shaderSignedZeroInfNanPreserveFloat32 = true;
+      props->shaderDenormPreserveFloat16 = true;
+      props->shaderDenormPreserveFloat32 = true;
+      props->shaderDenormFlushToZeroFloat16 = true;
+      props->shaderDenormFlushToZeroFloat32 = true;
+      props->shaderRoundingModeRTEFloat16 = true;
+      props->shaderRoundingModeRTEFloat32 = true;
+      props->shaderRoundingModeRTZFloat16 = true;
+      props->shaderRoundingModeRTZFloat32 = true;
    }
 
    if (p->arch_major == 5 || p->arch_major == 7) {

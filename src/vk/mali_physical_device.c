@@ -503,6 +503,8 @@ device_extensions_for_arch(uint32_t arch)
          ext.EXT_scalar_block_layout = true;
          ext.KHR_variable_pointers = true;
          ext.KHR_shader_float_controls2 = true;
+         /* Milestone 11 batch B6: 64-bit atomics. */
+         ext.KHR_shader_atomic_int64 = true;
    }
    /* Midgard offers an extension once its milestone has proven it. */
    if (arch == 5) {
@@ -800,6 +802,9 @@ get_features(struct vk_features *f, uint32_t arch)
       f->variablePointersStorageBuffer = true;
       f->variablePointers = true;
       f->shaderFloatControls2 = true;
+      /* Milestone 11 batch B6: ATOM_C.i64, AXCHG.i64, ACMPXCHG.i64. */
+      f->shaderBufferInt64Atomics = true;
+      f->shaderSharedInt64Atomics = true;
       /* Vulkan 1.3 batch 2: kraid takes demote; scoped barriers. */
       f->shaderDemoteToHelperInvocation = true;
       f->vulkanMemoryModel = true;

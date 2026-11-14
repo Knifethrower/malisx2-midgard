@@ -1221,8 +1221,9 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    }
    if (p->arch_major == 7) {
       props->apiVersion = MALI_API_VERSION_V7;
-      /* Vulkan 1.3; integer colour attachments render single-sampled. */
-      props->framebufferIntegerColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+      /* Vulkan 1.3. Integer colour attachments take 4 samples, as the
+       * image format answers say (milestone 11 batch B8). */
+      props->framebufferIntegerColorSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
       props->maxClipDistances = MALI_V7_MAX_CLIP_DISTANCES;
       props->maxCombinedClipAndCullDistances = MALI_V7_MAX_CLIP_DISTANCES;
       props->maxUniformBufferRange = 1u << 16;

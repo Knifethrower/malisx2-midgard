@@ -141,6 +141,10 @@ struct mali_graphics_sysvals {
     * struct mali_v7_vi_robust per attribute location (mali_shader.c
     * lower_vi_robust2). */
    mali_aligned_u64 vi_robust;
+   /* v7 vertex shaders that write memory: the draw's referenced-vertex
+    * bitmask (bit = raw vertex id), 0 when every vertex in the range is
+    * referenced (mali_shader.c v7_guard_vs_stores). */
+   mali_aligned_u64 vs_ref_mask;
 } __attribute__((aligned(8)));
 
 struct mali_v7_vi_robust {

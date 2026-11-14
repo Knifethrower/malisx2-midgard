@@ -419,7 +419,12 @@ pack_blend(const struct mali_gfx_pack_input *in, struct mali_gfx_baked *out)
       struct mali_blend_rt_baked *rt = &out->blend[i];
       const struct vk_color_blend_attachment_state *att = &cb->attachments[i];
       const VkFormat format = rp->color_attachment_formats[i];
-      const uint8_t loc = dyn->cal.color_map[i];
+      /* v7 compiles the colour outputs to attachment indices
+       * (mali_shader.c v7_remap_color_outputs). */
+      const uint8_t mapped = dyn->cal.color_map[i];
+      const uint8_t loc = PAN_ARCH >= 6 && PAN_ARCH < 9 && mapped != MESA_VK_ATTACHMENT_UNUSED
+                             ? i
+                             : mapped;
 
       rt->mode = MALI_BLEND_RT_OFF;
       rt->format = format;
@@ -720,8 +725,9 @@ color_attachment_written_mask(const struct mali_shader *fs,
    uint32_t mask = 0;
 
    for (uint32_t i = 0; i < MALI_MAX_RTS; i++) {
-      if (cal->color_map[i] != MESA_VK_ATTACHMENT_UNUSED &&
-          (by_shader & BITFIELD_BIT(cal->color_map[i])))
+      /* v7 shaders write attachment indices (v7_remap_color_outputs). */
+      const uint8_t loc = PAN_ARCH >= 6 && PAN_ARCH < 9 ? i : cal->color_map[i];
+      if (cal->color_map[i] != MESA_VK_ATTACHMENT_UNUSED && (by_shader & BITFIELD_BIT(loc)))
          mask |= BITFIELD_BIT(i);
    }
    return mask;

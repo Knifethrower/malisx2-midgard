@@ -529,6 +529,14 @@ device_extensions_for_arch(uint32_t arch)
          ext.KHR_pipeline_executable_properties = true;
          ext.KHR_maintenance5 = true;
          ext.KHR_maintenance6 = true;
+         /* Milestone 11 batch A4. */
+         ext.KHR_maintenance7 = true;
+         ext.EXT_dynamic_rendering_unused_attachments = true;
+         ext.EXT_vertex_input_dynamic_state = true;
+         ext.EXT_extended_dynamic_state3 = true;
+         ext.EXT_depth_clip_enable = true;
+         ext.EXT_host_image_copy = true;
+         ext.KHR_dynamic_rendering_local_read = true;
    }
    /* Midgard offers an extension once its milestone has proven it. */
    if (arch == 5) {
@@ -854,6 +862,23 @@ get_features(struct vk_features *f, uint32_t arch)
       f->pipelineExecutableInfo = true;
       f->maintenance5 = true;
       f->maintenance6 = true;
+      /* Milestone 11 batch A4. */
+      f->maintenance7 = true;
+      f->dynamicRenderingUnusedAttachments = true;
+      f->vertexInputDynamicState = true;
+      f->depthClipEnable = true;
+      f->extendedDynamicState3DepthClampEnable = true;
+      f->extendedDynamicState3RasterizationSamples = true;
+      f->extendedDynamicState3SampleMask = true;
+      f->extendedDynamicState3AlphaToCoverageEnable = true;
+      f->extendedDynamicState3LogicOpEnable = true;
+      f->extendedDynamicState3ColorBlendEnable = true;
+      f->extendedDynamicState3ColorBlendEquation = true;
+      f->extendedDynamicState3ColorWriteMask = true;
+      f->extendedDynamicState3DepthClipEnable = true;
+      f->extendedDynamicState3LineRasterizationMode = true;
+      f->hostImageCopy = true;
+      f->dynamicRenderingLocalRead = true;
       /* Vulkan 1.3 batch 2: kraid takes demote; scoped barriers. */
       f->shaderDemoteToHelperInvocation = true;
       f->vulkanMemoryModel = true;
@@ -1271,6 +1296,53 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
       props->blockTexelViewCompatibleMultipleLayers = false;
       props->maxCombinedImageSamplerDescriptorCount = 1;
       props->fragmentShadingRateClampCombinerInputs = false;
+      /* Milestone 11 batch A4: maintenance7 (the per-set dynamic buffer
+       * limits; no update-after-bind dynamic buffers on v7). */
+      props->robustFragmentShadingRateAttachmentAccess = false;
+      props->separateDepthStencilAttachmentAccess = false;
+      props->maxDescriptorSetTotalUniformBuffersDynamic =
+         props->maxDescriptorSetUniformBuffersDynamic;
+      props->maxDescriptorSetTotalStorageBuffersDynamic =
+         props->maxDescriptorSetStorageBuffersDynamic;
+      props->maxDescriptorSetTotalBuffersDynamic =
+         props->maxDescriptorSetUniformBuffersDynamic + props->maxDescriptorSetStorageBuffersDynamic;
+      props->maxDescriptorSetUpdateAfterBindTotalUniformBuffersDynamic = 0;
+      props->maxDescriptorSetUpdateAfterBindTotalStorageBuffersDynamic = 0;
+      props->maxDescriptorSetUpdateAfterBindTotalBuffersDynamic = 0;
+      /* extendedDynamicState3: the bake handles any topology switch, but
+       * nothing tests one across classes here yet. */
+      props->dynamicPrimitiveTopologyUnrestricted = false;
+      /* VK_EXT_host_image_copy: layouts are not tracked, so every one.
+       * The memory types of an image do not depend on HOST_TRANSFER. */
+      static const VkImageLayout host_copy_layouts[] = {
+         VK_IMAGE_LAYOUT_GENERAL,
+         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         VK_IMAGE_LAYOUT_PREINITIALIZED,
+         VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL,
+         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL,
+         VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL,
+         VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
+         VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL,
+         VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+         VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ_KHR,
+      };
+      props->pCopySrcLayouts = (VkImageLayout *)host_copy_layouts;
+      props->copySrcLayoutCount = ARRAY_SIZE(host_copy_layouts);
+      props->pCopyDstLayouts = (VkImageLayout *)host_copy_layouts;
+      props->copyDstLayoutCount = ARRAY_SIZE(host_copy_layouts);
+      props->identicalMemoryTypeRequirements = true;
+      /* VK_KHR_dynamic_rendering_local_read: tile reads of depth/stencil
+       * and of every sample (panvk's values). */
+      props->dynamicRenderingLocalReadDepthStencilAttachments = true;
+      props->dynamicRenderingLocalReadMultisampledAttachments = true;
    }
 
    if (p->arch_major == 5 || p->arch_major == 7) {
@@ -1304,6 +1376,8 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    props->deviceUUID[4] = 1;
    /* driverUUID: a hash of driverInfo, so never the blob's. */
    hash_uuid(props->driverUUID, driver_info, strlen(driver_info) + 1);
+   /* VK_EXT_host_image_copy: the image layouts follow this build's rules. */
+   memcpy(props->optimalTilingLayoutUUID, props->driverUUID, VK_UUID_SIZE);
    if (p->arch_major == 7)
       pipeline_cache_uuid(props->pipelineCacheUUID, MALI_SHADER_CACHE_ID_V7,
                           sizeof(MALI_SHADER_CACHE_ID_V7), p->gpu_id);

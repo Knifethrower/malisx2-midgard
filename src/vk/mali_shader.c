@@ -1953,6 +1953,56 @@ alpha_to_coverage_possible(const struct vk_graphics_pipeline_state *state)
    return state->ms && state->ms->alpha_to_coverage_enable;
 }
 
+#if PAN_ARCH >= 6 && PAN_ARCH < 9
+/*
+ * VK_KHR_dynamic_rendering_local_read on v7: colour outputs written to the
+ * attachment their location maps to (state->cal), so the BLEND of
+ * attachment i is the one of output DATA0 + i and reads blend slot i. An
+ * output no attachment takes is dropped (its writes are discarded).
+ */
+static bool
+v7_remap_color_outputs(nir_shader *nir, const struct vk_graphics_pipeline_state *state)
+{
+   if (!state || !state->cal)
+      return false;
+   uint8_t rt_of_loc[MESA_VK_MAX_COLOR_ATTACHMENTS];
+   memset(rt_of_loc, MESA_VK_ATTACHMENT_UNUSED, sizeof(rt_of_loc));
+   /* Entries past the pipeline's attachments keep Mesa's identity
+    * default; they map nothing. */
+   const uint32_t n = state->rp ? MIN2(state->rp->color_attachment_count,
+                                       MESA_VK_MAX_COLOR_ATTACHMENTS)
+                                : MESA_VK_MAX_COLOR_ATTACHMENTS;
+   bool identity = true;
+   for (uint32_t i = 0; i < n; i++) {
+      const uint8_t loc = state->cal->color_map[i];
+      if (loc < MESA_VK_MAX_COLOR_ATTACHMENTS)
+         rt_of_loc[loc] = i;
+      if (loc != i)
+         identity = false;
+   }
+   if (identity)
+      return false;
+
+   bool dropped = false;
+   nir_foreach_shader_out_variable_safe(var, nir) {
+      if (var->data.location < FRAG_RESULT_DATA0 || var->data.location > FRAG_RESULT_DATA7)
+         continue;
+      const unsigned loc = var->data.location - FRAG_RESULT_DATA0;
+      if (rt_of_loc[loc] == MESA_VK_ATTACHMENT_UNUSED) {
+         var->data.mode = nir_var_shader_temp;
+         exec_node_remove(&var->node);
+         nir_shader_add_variable(nir, var);
+         dropped = true;
+      } else {
+         var->data.location = FRAG_RESULT_DATA0 + rt_of_loc[loc];
+      }
+   }
+   if (dropped)
+      nir_fixup_deref_modes(nir);
+   return true;
+}
+#endif
+
 static bool
 is_demote(const nir_instr *instr)
 {
@@ -3020,6 +3070,14 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
 
       lower_nir(nir, info, s, false);
 
+#if PAN_ARCH >= 6 && PAN_ARCH < 9
+      if (v7_remap_color_outputs(nir, state)) {
+         /* Dropped outputs: shader temporaries nothing reads. */
+         NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+         NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+#endif
       nir_assign_io_var_locations(nir, nir_var_shader_out);
       lower_nir_io(nir);
       if (!MALI_PER_ARCH(shader_fs_keeps_dual_source)(dev, state) &&

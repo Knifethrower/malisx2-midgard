@@ -184,6 +184,8 @@ malisx2_vk = static_library(
   files('vk/mali_cmd_draw.c', 'vk/mali_cmd_render.c'),
   # Sync files and the Android window system; mali_android.c only on Android.
   files('vk/mali_sync_file.c', 'vk/mali_wsi.c'),
+  # VK_EXT_host_image_copy.
+  files('vk/mali_host_copy.c'),
   with_platform_android ? files('vk/mali_android.c') : files('vk/mali_wsi_linux.c', 'vk/mali_wsi_fbdev.c'),
   # Timing and command-stream capture (MALISX2_MEASURE).
   files('measurement/config.c', 'measurement/recorder.c', 'measurement/timing.c'),
@@ -193,7 +195,7 @@ malisx2_vk = static_library(
   c_args : _vk_c_args,
   dependencies : [idep_vulkan_lite_runtime_headers, idep_vulkan_util_headers,
                   idep_mesautil, idep_nir_headers, idep_pan_format,
-                  idep_mali_compiler, idep_pan_packers] +
+                  idep_mali_compiler, idep_pan_packers, idep_pan_tiling] +
                  (with_platform_android ? [] : [idep_vulkan_wsi_headers]),
   gnu_symbol_visibility : 'hidden',
 )
@@ -322,7 +324,7 @@ idep_mali_vk = declare_dependency(
   include_directories : [inc_malisx2, include_directories('vk'),
                          include_directories('measurement')],
   dependencies : [idep_vulkan_runtime, idep_vulkan_util, idep_mesautil,
-                  idep_mali_compiler, idep_pan_packers] +
+                  idep_mali_compiler, idep_pan_packers, idep_pan_tiling] +
                  (with_platform_android ? [] : [idep_vulkan_wsi, dep_gbm]),
 )
 malisx2_waist = _waist_variants[get_option('measurement').to_string()]

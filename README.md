@@ -1,3 +1,25 @@
+# malisx2 with a Midgard back half
+
+This is [bmdhacks/malisx2](https://github.com/bmdhacks/malisx2) 0.3.2 with the
+work of the PMVK project on top, most notably a **Midgard back half**: Vulkan on
+the Mali-T860 (Mesa architecture v5, kbase kernel interface 10.6, the RG552 on
+AmberELEC). Arm's own drivers stopped at Vulkan 1.0 there (Arm never shipped one
+for this device); this tree reports Vulkan 1.3 on it, CTS subset 8,977 pass with
+11 known fails, and runs vkQuake. It is offered only with `MALISX2_MIDGARD=1`.
+
+The same tree also carries (and the upstream PRs bmdhacks/malisx2#60 to #66 port
+parts of it): job-manager kernels from kbase interface 11.7 (the RK3326 and H700
+Mali-G31 handhelds), VK_KHR_display on a framebuffer device, and Vulkan 1.3 with
+most of Arm's optional features on the v7 (Bifrost) back half.
+
+Building is as below, except that Mesa comes from
+[Knifethrower/armsx2-turnip](https://github.com/Knifethrower/armsx2-turnip),
+branch `malisx2-midgard` (the commit `meson.build` pins).
+
+The original README follows.
+
+---
+
 # malisx2
 
 A Vulkan driver for Arm Mali GPUs that talks to Arm's **kbase** kernel
@@ -14,12 +36,12 @@ driver is built on Mesa's shared Vulkan runtime.
 ## Building
 
 The driver builds against Mesa sources checked out at `mesa/`: branch
-`malisx2` of [bmdhacks/armsx2-turnip](https://github.com/bmdhacks/armsx2-turnip)
+`malisx2-midgard` of [Knifethrower/armsx2-turnip](https://github.com/Knifethrower/armsx2-turnip)
 at the commit `meson.build` pins (`mesa_commit`). Only the sources are used;
 this repository's `mesa-glue/` builds the parts the driver needs.
 
     git init mesa
-    git -C mesa fetch --depth 1 https://github.com/bmdhacks/armsx2-turnip.git <mesa_commit>
+    git -C mesa fetch --depth 1 https://github.com/Knifethrower/armsx2-turnip.git <mesa_commit>
     git -C mesa checkout FETCH_HEAD
 
 Host (Linux):

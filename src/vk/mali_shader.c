@@ -75,6 +75,12 @@
 
 #include "mali_compiler.h"
 
+#if PAN_ARCH == 5
+#include "panfrost/compiler/midgard/midgard_quirks.h"
+#include "vk_format.h"
+#include "pan_format.h"
+#endif
+
 /* ---------------------------------------------------------------------- */
 /* System values                                                           */
 
@@ -1014,6 +1020,157 @@ ubo_addr_format(void)
 #endif
 }
 
+#if PAN_ARCH == 5
+static bool v5_lower_fine_derivs(nir_builder *b, nir_intrinsic_instr *intr, void *data);
+
+/* Demote on Midgard, which has only terminate (see v5_lower_demote). */
+static bool
+v5_demote_instr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   nir_variable *demoted = data;
+   b->cursor = nir_before_instr(&intr->instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_demote:
+      nir_store_var(b, demoted, nir_imm_true(b), 1);
+      nir_instr_remove(&intr->instr);
+      return true;
+   case nir_intrinsic_demote_if:
+      nir_store_var(b, demoted, nir_ior(b, nir_load_var(b, demoted), intr->src[0].ssa), 1);
+      nir_instr_remove(&intr->instr);
+      return true;
+   case nir_intrinsic_is_helper_invocation: {
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *r = nir_ior(b, &intr->def, nir_load_var(b, demoted));
+      nir_def_rewrite_uses_after(&intr->def, r);
+      return true;
+   }
+   case nir_intrinsic_store_deref:
+   case nir_intrinsic_copy_deref:
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap: {
+      const bool image = intr->intrinsic == nir_intrinsic_image_deref_store ||
+                         intr->intrinsic == nir_intrinsic_image_deref_atomic ||
+                         intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
+      nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+      if (!image && nir_deref_mode_is(d, nir_var_shader_out)) {
+         /* Outputs: the demoted pixel is discarded here. */
+         nir_terminate_if(b, nir_load_var(b, demoted));
+         return true;
+      }
+      if (!image && !nir_deref_mode_is_one_of(d, nir_var_mem_ssbo | nir_var_mem_global))
+         return false;
+      /* A helper invocation's writes have no effect. */
+      nir_push_if(b, nir_inot(b, nir_load_var(b, demoted)));
+      nir_instr_remove(&intr->instr);
+      nir_builder_instr_insert(b, &intr->instr);
+      nir_pop_if(b, NULL);
+      if (nir_intrinsic_infos[intr->intrinsic].has_dest) {
+         nir_def *undef = nir_undef(b, intr->def.num_components, intr->def.bit_size);
+         nir_def *phi = nir_if_phi(b, &intr->def, undef);
+         nir_def_rewrite_uses_after(&intr->def, phi);
+      }
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+/* The intrinsics are collected first: the memory writes move into new
+ * blocks. Only in fragment shaders that demote. */
+static bool
+v5_lower_demote(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+   bool any = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                (nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_demote ||
+                 nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_demote_if))
+               any = true;
+         }
+      }
+   }
+   if (!any)
+      return false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_variable *demoted = nir_local_variable_create(impl, glsl_bool_type(), "demoted");
+      nir_builder b = nir_builder_at(nir_before_impl(impl));
+      nir_store_var(&b, demoted, nir_imm_false(&b), 1);
+      struct util_dynarray list;
+      util_dynarray_init(&list, NULL);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic)
+               util_dynarray_append_typed(&list, nir_intrinsic_instr *, nir_instr_as_intrinsic(instr));
+         }
+      }
+      util_dynarray_foreach(&list, nir_intrinsic_instr *, i)
+         v5_demote_instr(&b, *i, demoted);
+      util_dynarray_fini(&list);
+      nir_progress(true, impl, nir_metadata_none);
+   }
+   return true;
+}
+
+/* Vulkan 1.1 on Midgard: subgroups of one invocation with basic operations
+ * (mali_physical_device.c). Midgard's compiler has no subgroup
+ * instructions, and at size one none are needed: the invocation is its own
+ * subgroup, so it is always elected, and a barrier whose execution and
+ * memory scopes stay within the subgroup orders nothing that program order
+ * does not. */
+static bool
+v5_lower_subgroups(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *val;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_subgroup_size:
+      val = nir_imm_int(b, 1);
+      break;
+   case nir_intrinsic_load_subgroup_invocation:
+      val = nir_imm_int(b, 0);
+      break;
+   case nir_intrinsic_load_subgroup_id:
+      val = nir_load_local_invocation_index(b);
+      break;
+   case nir_intrinsic_load_num_subgroups: {
+      nir_def *size = nir_load_workgroup_size(b);
+      val = nir_imul(b, nir_imul(b, nir_channel(b, size, 0), nir_channel(b, size, 1)),
+                     nir_channel(b, size, 2));
+      break;
+   }
+   case nir_intrinsic_elect:
+      val = nir_imm_true(b);
+      break;
+   case nir_intrinsic_barrier:
+      if (nir_intrinsic_execution_scope(intr) > SCOPE_SUBGROUP)
+         return false;
+      if (nir_intrinsic_memory_scope(intr) > SCOPE_SUBGROUP) {
+         /* Keep the memory barrier, drop the subgroup execution barrier. */
+         if (nir_intrinsic_execution_scope(intr) == SCOPE_NONE)
+            return false;
+         nir_intrinsic_set_execution_scope(intr, SCOPE_NONE);
+         return true;
+      }
+      nir_instr_remove(&intr->instr);
+      return true;
+   default:
+      return false;
+   }
+
+   nir_def_replace(&intr->def, val);
+   return true;
+}
+#endif
+
 static nir_address_format
 ssbo_addr_format(const struct vk_pipeline_robustness_state *rs)
 {
@@ -1065,7 +1222,41 @@ MALI_PER_ARCH(shader_preprocess)(struct mali_device *dev, nir_shader *nir,
 
    /* Texture lowering has to happen before descriptor lowering: some of it
     * produces size queries that descriptor lowering handles. */
+#if PAN_ARCH == 5
+   /* Midgard reads these through varyings with special buffers. */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      /* Input attachments are plain images here, and their fragment
+       * coordinate must reach the varying lowering below. */
+      const nir_input_attachment_options ia_opts = {
+         .use_view_id_for_layer = true,
+      };
+      NIR_PASS(_, nir, nir_lower_input_attachments, &ia_opts);
+      const nir_lower_sysvals_to_varyings_options sv_opts = {
+         .frag_coord = true,
+         .front_face = true,
+         .point_coord = true,
+      };
+      /* Before the frag coord becomes a varying: the fine derivatives read it. */
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, v5_lower_fine_derivs, nir_metadata_control_flow,
+               NULL);
+      NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &sv_opts);
+      /* The face is a bool, which the pass leaves smooth (only integer
+       * types go flat): Midgard then reads the FACE buffer with
+       * perspective correction (CTS glsl.builtin_var.frontfacing). */
+      nir_foreach_shader_in_variable(var, nir) {
+         if (var->data.location == VARYING_SLOT_FACE)
+            var->data.interpolation = INTERP_MODE_FLAT;
+      }
+   }
+#endif
    NIR_PASS(_, nir, nir_lower_system_values);
+#if PAN_ARCH == 5
+   /* After vtn's system value variables become intrinsics, before the
+    * compute ones are lowered: it makes local invocation indices and
+    * workgroup sizes, which that pass lowers. */
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, v5_lower_subgroups, nir_metadata_control_flow,
+            NULL);
+#endif
 
    nir_lower_compute_system_values_options cs_opts = {
       .has_base_workgroup_id = has_base_workgroup_id,
@@ -1296,6 +1487,379 @@ layout_check_binding(struct layout_check *c, uint32_t set, uint32_t binding)
    c->binding = binding;
 }
 
+#if PAN_ARCH == 5
+/* A 3D texture's sample with a texel offset (not a texel fetch). */
+static bool
+is_3d_offset_sample(const nir_instr *instr, const void *data)
+{
+   const nir_tex_instr *tex = nir_instr_as_tex(instr);
+   return tex->sampler_dim == GLSL_SAMPLER_DIM_3D && tex->op != nir_texop_txf &&
+          nir_tex_instr_src_index(tex, nir_tex_src_offset) >= 0;
+}
+
+/* A texel buffer is an Attribute (mali_descriptor_set.c), which Bifrost's
+ * compiler fetches as one; Midgard's fetches a buffer txf as a 1D texture
+ * from the texture table, which has no such entry (a vertex job read
+ * texture 16 of a null table, ADDR_RANGE_FAULT: CTS
+ * memory.pipeline_barrier...uniform_texel_buffer). Midgard reads storage
+ * images through attributes, so the fetch becomes an image load of the
+ * same index. After the descriptor lowering, which numbered it. */
+static bool
+v5_lower_txf_buf(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_BUF || tex->op != nir_texop_txf)
+      return false;
+
+   b->cursor = nir_before_instr(instr);
+   nir_def *index = nir_imm_int(b, tex->texture_index);
+   const int off = nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
+   if (off >= 0)
+      index = tex->src[off].src.ssa;
+   const int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   assert(c >= 0);
+   nir_def *x = nir_channel(b, tex->src[c].src.ssa, 0);
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *coord = nir_vec4(b, x, zero, zero, zero);
+   nir_def *res = nir_image_load(b, tex->def.num_components, tex->def.bit_size, index, coord,
+                                 nir_undef(b, 1, 32), zero, .image_dim = GLSL_SAMPLER_DIM_BUF,
+                                 .image_array = false, .dest_type = tex->dest_type,
+                                 .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   nir_def_replace(&tex->def, res);
+   return true;
+}
+
+/* One fetch per element of the binding array, taken by the index: Midgard's
+ * texel fetch reads its texture handle only as an immediate. */
+static nir_tex_instr *
+v5_txf_ladder_fetch(nir_builder *b, nir_tex_instr *tex, unsigned k)
+{
+   /* Inserted before its offset goes: a clone's sources join their use
+    * lists on insertion. */
+   nir_tex_instr *c = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+   nir_builder_instr_insert(b, &c->instr);
+   nir_tex_instr_remove_src(c, nir_tex_instr_src_index(c, nir_tex_src_texture_offset));
+   c->texture_index = tex->texture_index + k;
+   c->backend_flags = 0;
+   return c;
+}
+
+static nir_def *
+v5_txf_ladder_from(nir_builder *b, nir_tex_instr *tex, nir_def *idx, unsigned k, unsigned n)
+{
+   if (k + 1 == n)
+      return &v5_txf_ladder_fetch(b, tex, k)->def;
+   nir_push_if(b, nir_ieq_imm(b, idx, k));
+   nir_tex_instr *c = v5_txf_ladder_fetch(b, tex, k);
+   nir_push_else(b, NULL);
+   nir_def *rest = v5_txf_ladder_from(b, tex, idx, k + 1, n);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, &c->def, rest);
+}
+
+/* The marked fetches are collected first: the ladder adds blocks. */
+static bool
+v5_txf_ladder(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      struct util_dynarray fetches;
+      util_dynarray_init(&fetches, NULL);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex &&
+                (nir_instr_as_tex(instr)->backend_flags & MALI_V5_TXF_LADDER_MARK))
+               util_dynarray_append_typed(&fetches, nir_tex_instr *, nir_instr_as_tex(instr));
+         }
+      }
+      nir_builder b = nir_builder_create(impl);
+      util_dynarray_foreach(&fetches, nir_tex_instr *, f) {
+         nir_tex_instr *tex = *f;
+         const unsigned n = tex->backend_flags & ~MALI_V5_TXF_LADDER_MARK;
+         nir_def *idx = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_texture_offset)].src.ssa;
+         b.cursor = nir_before_instr(&tex->instr);
+         nir_def *res = v5_txf_ladder_from(&b, tex, idx, 0, n);
+         nir_def_replace(&tex->def, res);
+      }
+      const bool p = util_dynarray_num_elements(&fetches, nir_tex_instr *) != 0;
+      progress |= p;
+      nir_progress(p, impl, nir_metadata_none);
+      util_dynarray_fini(&fetches);
+   }
+   return progress;
+}
+
+/* Vulkan clamps a float written to a UNORM or SNORM storage image; Midgard's
+ * store converts without clamping, and a value out of range wraps or reads
+ * back 0 (vkQuake's overbright lightmaps, RGBA8, came out black). */
+static bool
+v5_clamp_image_store(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_image_store)
+      return false;
+   const enum pipe_format fmt = nir_intrinsic_format(intr);
+   if (fmt == PIPE_FORMAT_NONE)
+      return false;
+   const bool unorm = util_format_is_unorm(fmt);
+   const bool snorm = util_format_is_snorm(fmt);
+   if (!unorm && !snorm)
+      return false;
+   nir_def *v = intr->src[3].ssa;
+   if (v->bit_size != 32 && v->bit_size != 16)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *c = unorm ? nir_fsat(b, v)
+                      : nir_fmin(b, nir_fmax(b, v, nir_imm_floatN_t(b, -1.0, v->bit_size)),
+                                 nir_imm_floatN_t(b, 1.0, v->bit_size));
+   nir_src_rewrite(&intr->src[3], c);
+   return true;
+}
+
+/* Midgard's image unit addresses a 1D array as a 3D buffer with T = 1 and
+ * the layers in R (mali_image_view.c), so the layer moves from y to z
+ * (CTS image.store.with_format.1d_array, image.qualifiers.*.1d_array). */
+static bool
+v5_lower_1d_array_image(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_image_texel_address:
+      break;
+   default:
+      return false;
+   }
+   if (nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_1D || !nir_intrinsic_image_array(intr))
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *c = intr->src[1].ssa;
+   nir_def *zero = nir_imm_intN_t(b, 0, c->bit_size);
+   nir_def *comps[4] = {nir_channel(b, c, 0), zero, nir_channel(b, c, 1), zero};
+   nir_src_rewrite(&intr->src[1], nir_vec(b, comps, c->num_components));
+   return true;
+}
+
+/* Cube coordinates onto their face, in [0, 1] (Vulkan's cube map face
+ * selection): the derivatives of these give the LOD. */
+static nir_def *
+v5_cube_face_st(nir_builder *b, nir_def *c)
+{
+   nir_def *x = nir_channel(b, c, 0), *y = nir_channel(b, c, 1), *z = nir_channel(b, c, 2);
+   nir_def *ax = nir_fabs(b, x), *ay = nir_fabs(b, y), *az = nir_fabs(b, z);
+   nir_def *is_x = nir_iand(b, nir_fge(b, ax, ay), nir_fge(b, ax, az));
+   nir_def *is_y = nir_iand(b, nir_inot(b, is_x), nir_fge(b, ay, az));
+   nir_def *ma = nir_bcsel(b, is_x, ax, nir_bcsel(b, is_y, ay, az));
+   nir_def *sc = nir_bcsel(b, is_x, nir_bcsel(b, nir_flt_imm(b, x, 0), z, nir_fneg(b, z)),
+                 nir_bcsel(b, is_y, x, nir_bcsel(b, nir_flt_imm(b, z, 0), nir_fneg(b, x), x)));
+   nir_def *tc = nir_bcsel(b, is_y, nir_bcsel(b, nir_flt_imm(b, y, 0), nir_fneg(b, z), z), nir_fneg(b, y));
+   nir_def *inv = nir_frcp(b, nir_fmul_imm(b, ma, 2.0));
+   return nir_vec2(b, nir_fadd_imm(b, nir_fmul(b, sc, inv), 0.5),
+                   nir_fadd_imm(b, nir_fmul(b, tc, inv), 0.5));
+}
+
+/* A query of tex's texture or sampler, with its derefs. Four components of
+ * the sampler's descriptor for nir_texop_sampler_descriptor_amd. */
+static nir_def *
+v5_tex_query(nir_builder *b, const nir_tex_instr *tex, nir_texop op, nir_alu_type type)
+{
+   unsigned n = op == nir_texop_txs ? 1 : 0;
+   for (unsigned i = 0; i < tex->num_srcs; i++)
+      n += tex->src[i].src_type == nir_tex_src_texture_deref ||
+           tex->src[i].src_type == nir_tex_src_sampler_deref;
+
+   nir_tex_instr *q = nir_tex_instr_create(b->shader, n);
+   q->op = op;
+   q->sampler_dim = tex->sampler_dim;
+   q->is_array = tex->is_array;
+   q->is_shadow = tex->is_shadow;
+   q->is_new_style_shadow = tex->is_new_style_shadow;
+   q->texture_index = tex->texture_index;
+   q->sampler_index = tex->sampler_index;
+   q->can_speculate = tex->can_speculate;
+   q->texture_non_uniform = tex->texture_non_uniform;
+   q->sampler_non_uniform = tex->sampler_non_uniform;
+   q->dest_type = type;
+
+   unsigned s = 0;
+   for (unsigned i = 0; i < tex->num_srcs; i++) {
+      if (tex->src[i].src_type == nir_tex_src_texture_deref ||
+          tex->src[i].src_type == nir_tex_src_sampler_deref)
+         q->src[s++] = nir_tex_src_for_ssa(tex->src[i].src_type, tex->src[i].src.ssa);
+   }
+   if (op == nir_texop_txs)
+      q->src[s++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
+
+   nir_def_init(&q->instr, &q->def, nir_tex_instr_dest_size(q), nir_alu_type_get_type_size(type));
+   nir_builder_instr_insert(b, &q->instr);
+   return &q->def;
+}
+
+/* textureQueryLod: Midgard has no LOD query (the result was undefined, CTS
+ * glsl.texture_functions.query.texturequerylod). The LOD is log2 of the
+ * larger screen-space derivative of the texel coordinates; the level is that
+ * clamped by the sampler and to the view's levels.
+ * Before the descriptor lowering, which takes the size and level queries. */
+static bool
+v5_lower_query_lod(nir_builder *b, nir_instr *instr, UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+   nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->op != nir_texop_lod)
+      return false;
+
+   b->cursor = nir_before_instr(instr);
+   const int ci = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   assert(ci >= 0);
+   nir_def *coord = tex->src[ci].src.ssa;
+   const bool cube = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+   const unsigned dims = cube ? 2 : glsl_get_sampler_dim_coordinate_components(tex->sampler_dim);
+
+   nir_def *size = v5_tex_query(b, tex, nir_texop_txs, nir_type_int32);
+   size = nir_i2f32(b, nir_trim_vector(b, size, dims));
+   nir_def *levels = v5_tex_query(b, tex, nir_texop_query_levels, nir_type_int32);
+
+   nir_def *st = cube ? v5_cube_face_st(b, coord) : nir_trim_vector(b, coord, dims);
+   nir_def *dx = nir_fmul(b, nir_ddx(b, st), size);
+   nir_def *dy = nir_fmul(b, nir_ddy(b, st), size);
+   nir_def *rho2 = nir_fmax(b, nir_fdot(b, dx, dx), nir_fdot(b, dy, dy));
+   nir_def *lod = nir_fmul_imm(b, nir_flog2(b, rho2), 0.5);
+   /* The sampler (v5.xml Sampler, from the set: mali_nir_lower_descriptors_v7.c):
+    * mipmap mode in word 0 bits 3..4 (0 nearest), minimum and maximum LOD
+    * as unsigned 8.8 in word 1. */
+   nir_def *samp = v5_tex_query(b, tex, nir_texop_sampler_descriptor_amd, nir_type_uint32);
+   nir_def *w0 = nir_channel(b, samp, 0), *w1 = nir_channel(b, samp, 1);
+   nir_def *min_lod = nir_fmul_imm(b, nir_u2f32(b, nir_iand_imm(b, w1, 0xffff)), 1.0 / 256.0);
+   nir_def *max_lod = nir_fmul_imm(b, nir_u2f32(b, nir_ushr_imm(b, w1, 16)), 1.0 / 256.0);
+   nir_def *nearest = nir_ieq_imm(b, nir_iand_imm(b, nir_ushr_imm(b, w0, 3), 3), 0);
+   nir_def *max_level = nir_i2f32(b, nir_iadd_imm(b, levels, -1));
+   nir_def *level = nir_fmin(b, nir_fmax(b, lod, min_lod), max_lod);
+   level = nir_fmin(b, nir_fmax(b, level, nir_imm_float(b, 0.0)), max_level);
+   /* Nearest: ceil(lambda + 0.5) - 1 (Vulkan's level selection). */
+   level = nir_bcsel(b, nearest, nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, level, 0.5)), -1.0), level);
+   level = nir_fmax(b, level, nir_imm_float(b, 0.0));
+
+   nir_def_replace(&tex->def, nir_vec2(b, level, lod));
+   return true;
+}
+
+/* Midgard's barrier does not wait for the load/store unit: an image store
+ * (an attribute store with a format conversion) can still be in flight when
+ * the other invocations pass the barrier and read the texel (CTS
+ * image.qualifiers.*.r32f; tests/shaderprobe/shaders/ctsq_f.comp gives other
+ * sums on every run). A load the thread has to wait for holds it until its
+ * earlier stores have landed (ctsq_fb.comp), so in a shader with a
+ * workgroup barrier each image store is followed by a load of the same texel
+ * and a branch on it. The branch stores the value back, never taken in
+ * practice (one NaN payload), and writes what is there anyway. */
+static bool
+v5_has_workgroup_barrier(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_barrier &&
+                nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP)
+               return true;
+            /* The same holds for the thread itself: a load after its own
+             * store read the old texel (CTS
+             * subgroups.basic.compute.subgroupmemorybarrierimage). */
+            if (intr->intrinsic == nir_intrinsic_image_load ||
+                intr->intrinsic == nir_intrinsic_image_atomic ||
+                intr->intrinsic == nir_intrinsic_image_atomic_swap)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+static void
+v5_fence_image_store(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *val = intr->src[3].ssa;
+   nir_def *back = nir_image_load(b, val->num_components, val->bit_size, intr->src[0].ssa,
+                                  intr->src[1].ssa, intr->src[2].ssa, intr->src[4].ssa,
+                                  .image_dim = nir_intrinsic_image_dim(intr),
+                                  .image_array = nir_intrinsic_image_array(intr),
+                                  .format = nir_intrinsic_format(intr),
+                                  .access = nir_intrinsic_access(intr),
+                                  .dest_type = nir_intrinsic_src_type(intr));
+   nir_push_if(b, nir_ieq_imm(b, nir_channel(b, back, 0), 0x7fc0dea5));
+   nir_image_store(b, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa, back,
+                   intr->src[4].ssa, .image_dim = nir_intrinsic_image_dim(intr),
+                   .image_array = nir_intrinsic_image_array(intr),
+                   .format = nir_intrinsic_format(intr), .access = nir_intrinsic_access(intr),
+                   .src_type = nir_intrinsic_src_type(intr));
+   nir_pop_if(b, NULL);
+}
+
+/* The stores are collected first: the fence adds one of its own. */
+static bool
+v5_fence_image_stores(nir_shader *nir)
+{
+   if (!v5_has_workgroup_barrier(nir))
+      return false;
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      struct util_dynarray stores;
+      util_dynarray_init(&stores, NULL);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_image_store)
+               util_dynarray_append_typed(&stores, nir_intrinsic_instr *, nir_instr_as_intrinsic(instr));
+         }
+      }
+      nir_builder b = nir_builder_create(impl);
+      util_dynarray_foreach(&stores, nir_intrinsic_instr *, st)
+         v5_fence_image_store(&b, *st);
+      progress |= util_dynarray_num_elements(&stores, nir_intrinsic_instr *) != 0;
+      nir_progress(progress, impl, nir_metadata_none);
+      util_dynarray_fini(&stores);
+   }
+   return progress;
+}
+
+static bool
+v5_lower_fine_derivs(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   bool x;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_ddx:
+   case nir_intrinsic_ddx_fine:
+      x = true;
+      break;
+   case nir_intrinsic_ddy:
+   case nir_intrinsic_ddy_fine:
+      x = false;
+      break;
+   default:
+      return false;
+   }
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *v = intr->src[0].ssa;
+   /* ddx needs the row's parity, ddy the column's. */
+   nir_def *c = nir_channel(b, nir_load_frag_coord(b), x ? 1 : 0);
+   nir_def *odd = nir_fge_imm(b, nir_ffract(b, nir_fmul_imm(b, c, 0.5)), 0.5);
+   nir_def *sgn = nir_bcsel(b, odd, nir_imm_float(b, -1.0), nir_imm_float(b, 1.0));
+   sgn = nir_f2fN(b, sgn, v->bit_size);
+   sgn = nir_replicate(b, sgn, v->num_components);
+   nir_def *avg = x ? nir_ddx_coarse(b, v) : nir_ddy_coarse(b, v);
+   nir_def *half = x ? nir_ddx_coarse(b, nir_fmul(b, v, sgn)) : nir_ddy_coarse(b, nir_fmul(b, v, sgn));
+   nir_def_replace(&intr->def, nir_fadd(b, avg, nir_fmul(b, sgn, half)));
+   return true;
+}
+#endif
+
 static void
 layout_check_deref(struct layout_check *c, nir_src *src)
 {
@@ -1406,6 +1970,14 @@ lower_nir(struct mali_device *dev, nir_shader *nir, const struct mali_shader_com
                        "does not have",
                        mesa_shader_stage_name(nir->info.stage), check.set, check.binding);
 
+#if PAN_ARCH == 5
+   /* Demote, with variables and derefs still there (its flag is a local
+    * variable, lowered to SSA next). */
+   NIR_PASS(_, nir, v5_lower_demote);
+   /* Midgard has no indexed temporaries. */
+   NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp, UINT32_MAX);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+#endif
    NIR_PASS(_, nir, nir_opt_large_constants, NULL, 32);
 
    const nir_opt_access_options access_options = {
@@ -1425,10 +1997,34 @@ lower_nir(struct mali_device *dev, nir_shader *nir, const struct mali_shader_com
     * sample count query this adds (panvk_lower_nir). */
    NIR_PASS(_, nir, pan_nir_lower_image_ms);
 
+#if PAN_ARCH == 5
+   /* The G31 applies a 3D texture's texel offset wrongly under mirrored
+    * repeat (whole texels out, CTS glsl.texture_functions
+    * texture*offset.mirrored_repeat.sampler3d); the sampler's wrap mode
+    * is not known here, so every 3D sample with an offset adds it to the
+    * coordinate instead (offset / size, a size query the descriptor
+    * lowering below handles), after the projection. */
+   const nir_lower_tex_options tex_3d_offset = {
+      .lower_txp = BITFIELD_BIT(GLSL_SAMPLER_DIM_3D),
+      .lower_offset_filter = is_3d_offset_sample,
+   };
+   NIR_PASS(_, nir, nir_lower_tex, &tex_3d_offset);
+#endif
+
+#if PAN_ARCH == 5
+   NIR_PASS(_, nir, nir_shader_instructions_pass, v5_lower_query_lod, nir_metadata_none, NULL);
+#endif
    /* Per-type descriptor tables (mali_shader.h). */
    if (!mali_nir_lower_descriptors_v7(nir, rs, ssbo_addr_format(rs), info->layout, &s->desc,
                                       &s->v7))
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+#if PAN_ARCH == 5
+   NIR_PASS(_, nir, v5_txf_ladder);
+   NIR_PASS(_, nir, nir_shader_instructions_pass, v5_lower_txf_buf, nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, v5_lower_1d_array_image, nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, v5_clamp_image_store, nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, v5_fence_image_stores);
+#endif
 #else
    mali_nir_lower_descriptors(nir, rs, info->layout, &s->desc);
 #endif
@@ -1667,8 +2263,8 @@ lower_nir_io(nir_shader *nir, bool mediump_io)
    /* Constant offsets for the constant-indexed derefs left above. */
    NIR_PASS(_, nir, nir_opt_constant_folding);
    /* Vertex and fragment I/O only; a geometry shader's goes to memory
-    * (mali_shader.c, "Geometry shaders"). */
-   if (mediump_io &&
+    * (Midgard's varyings stay 32-bit: 16-bit ones draw wrong, CTS glsl.*). */
+   if (PAN_ARCH != 5 && mediump_io &&
        (nir->info.stage == MESA_SHADER_VERTEX || nir->info.stage == MESA_SHADER_FRAGMENT))
       pan_nir_lower_mediump_io(nir);
 }
@@ -2006,7 +2602,81 @@ found:
    nir_progress(true, impl, nir_metadata_control_flow);
 }
 
-#if PAN_ARCH < 9
+#if PAN_ARCH == 5
+/* Midgard has one kind of derivative. */
+static bool
+v5_lower_fine_coarse_derivs(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_ddx_fine:
+   case nir_intrinsic_ddx_coarse:
+      intr->intrinsic = nir_intrinsic_ddx;
+      return true;
+   case nir_intrinsic_ddy_fine:
+   case nir_intrinsic_ddy_coarse:
+      intr->intrinsic = nir_intrinsic_ddy;
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Midgard: an offset descriptor lowering left that turned out constant goes
+ * into the instruction's immediate index. A computed one is taken from a
+ * register as the whole table index (Mesa's emit_texop_native), so an
+ * immediate base beside it is folded into it. */
+static bool
+v5_fold_tex_offsets(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+{
+   bool progress = false;
+   int i = nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
+   if (i >= 0 && nir_src_is_const(tex->src[i].src)) {
+      tex->texture_index += nir_src_as_uint(tex->src[i].src);
+      nir_tex_instr_remove_src(tex, i);
+      progress = true;
+   } else if (i >= 0 && tex->texture_index) {
+      b->cursor = nir_before_instr(&tex->instr);
+      nir_src_rewrite(&tex->src[i].src,
+                      nir_iadd_imm(b, tex->src[i].src.ssa, tex->texture_index));
+      tex->texture_index = 0;
+      progress = true;
+   }
+   i = nir_tex_instr_src_index(tex, nir_tex_src_sampler_offset);
+   if (i >= 0 && nir_src_is_const(tex->src[i].src)) {
+      tex->sampler_index += nir_src_as_uint(tex->src[i].src);
+      nir_tex_instr_remove_src(tex, i);
+      progress = true;
+   } else if (i >= 0 && tex->sampler_index) {
+      b->cursor = nir_before_instr(&tex->instr);
+      nir_src_rewrite(&tex->src[i].src,
+                      nir_iadd_imm(b, tex->src[i].src.ssa, tex->sampler_index));
+      tex->sampler_index = 0;
+      progress = true;
+   }
+   return progress;
+}
+#endif
+
+#if PAN_ARCH == 5
+static bool
+v5_lower_sample_mask_write(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location != FRAG_RESULT_SAMPLE_MASK)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *mask = nir_channel(b, intr->src[0].ssa, 0);
+   nir_def *bit = nir_ishl(b, nir_imm_int(b, 1), nir_load_sample_id(b));
+   nir_discard_if(b, nir_ieq_imm(b, nir_iand(b, mask, bit), 0));
+   nir_instr_remove(&intr->instr);
+   b->shader->info.outputs_written &= ~BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
+   b->shader->info.fs.uses_sample_shading = true;
+   BITSET_SET(b->shader->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID);
+   return true;
+}
+#endif
+
+#if PAN_ARCH < 9 && PAN_ARCH >= 6
 /* ---------------------------------------------------------------------- */
 /* Stencil tile reads                                                      */
 
@@ -2516,6 +3186,35 @@ lower_fragment_idiv(nir_builder *b, nir_instr *instr, UNUSED void *data)
    return nir_bcsel(b, nir_ilt_imm(b, nir_ixor(b, numer, denom), 0), nir_ineg(b, q), q);
 }
 
+#if PAN_ARCH == 5
+/*
+ * Midgard's compiler has no push constants: the FAU block is the last uniform
+ * buffer of the stage (mali_jm_cmd_dispatch.c). This runs after the compiler's
+ * own memory-access lowering, so each component is its own load: one wider
+ * load could cross the 16-byte line a Midgard load has to stay within.
+ */
+static bool
+v5_push_to_ubo(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_push_constant)
+      return false;
+   const uint32_t ubo = *(const uint32_t *)data;
+   const unsigned bytes = intr->def.bit_size / 8;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *base = nir_iadd_imm(b, intr->src[0].ssa, nir_intrinsic_base(intr));
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < intr->def.num_components; c++) {
+      comps[c] = nir_load_ubo(b, 1, intr->def.bit_size, nir_imm_int(b, ubo),
+                              nir_iadd_imm(b, base, c * bytes), .align_mul = bytes,
+                              .align_offset = 0, .range_base = 0, .range = ~0u);
+   }
+   nir_def_replace(&intr->def, nir_vec(b, comps, intr->def.num_components));
+   return true;
+}
+#endif
+
+
 static VkResult
 compile_nir(struct mali_device *dev, nir_shader *nir,
             const struct pan_compile_inputs *compile_inputs,
@@ -2532,7 +3231,10 @@ compile_nir(struct mali_device *dev, nir_shader *nir,
    } while (hoisted);
    NIR_PASS(_, nir, nir_shader_alu_pass, drop_trunc_before_f2i,
             nir_metadata_control_flow, NULL);
-#if PAN_ARCH < 9
+#if PAN_ARCH == 5
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_shader_tex_pass, v5_fold_tex_offsets, nir_metadata_control_flow, NULL);
+#elif PAN_ARCH < 9
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, v7_vec4_load_align, nir_metadata_all, NULL);
 #endif
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
@@ -2559,6 +3261,13 @@ compile_nir(struct mali_device *dev, nir_shader *nir,
 #if PAN_ARCH >= 9
    lower_dyn_ubo_offsets(nir, s);
 #endif
+#if PAN_ARCH == 5
+   if (s->fau.total_count) {
+      uint32_t ubo = s->v7.count[MALI_V7_DESC_TABLE_UBO] + s->v7.dyn_ubo_count;
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, v5_push_to_ubo,
+               nir_metadata_control_flow, &ubo);
+   }
+#endif
 
    /* The driver's words come first; the backend may put promoted
     * constants after them. */
@@ -2568,18 +3277,50 @@ compile_nir(struct mali_device *dev, nir_shader *nir,
    struct util_dynarray binary;
    util_dynarray_init(&binary, NULL);
    char why[160];
+#if PAN_ARCH == 5
+   /* Over 8 work registers a Midgard shader runs half the threads: a clone
+    * for a second try that reloads buffer values inside loops (Mesa's
+    * midgard_remat_loop_loads; vkQuake's GPU lightmap update, 10 -> 8). */
+   nir_shader *retry = nir_shader_clone(NULL, nir);
+   const struct pan_shader_info info_in = s->info;
+#endif
    enum mali_compile_status st =
       mali_compile_nir(nir, &inputs, &binary, &s->info, why, sizeof(why));
    if (st != MALI_COMPILE_OK) {
+#if PAN_ARCH == 5
+      ralloc_free(retry);
+#endif
       util_dynarray_fini(&binary);
       return vk_errorf(dev, VK_ERROR_INVALID_SHADER_NV, "%s shader: %s",
                        mesa_shader_stage_name(nir->info.stage), why);
    }
+#if PAN_ARCH == 5
+   if (s->info.work_reg_count > 8) {
+      struct pan_compile_inputs inputs2 = inputs;
+      inputs2.midgard_remat_loop_loads = true;
+      struct pan_shader_info info2 = info_in;
+      struct util_dynarray binary2;
+      util_dynarray_init(&binary2, NULL);
+      char why2[160];
+      if (mali_compile_nir(retry, &inputs2, &binary2, &info2, why2, sizeof(why2)) ==
+             MALI_COMPILE_OK &&
+          info2.work_reg_count <= 8) {
+         util_dynarray_fini(&binary);
+         binary = binary2;
+         s->info = info2;
+      } else {
+         util_dynarray_fini(&binary2);
+      }
+   }
+   ralloc_free(retry);
+#endif
 
+   #if PAN_ARCH != 5
    /* The FAU size including promoted constants (info counts 32-bit
     * halves). */
    s->fau.total_count = DIV_ROUND_UP(s->info.fau.count, 2);
    s->info.fau.count = s->fau.total_count * 2;
+#endif
 
    if (binary.size) {
       s->bin = malloc(binary.size);
@@ -2626,7 +3367,8 @@ v7_fixup_info(struct mali_device *dev, const nir_shader *nir, struct mali_shader
                        mesa_shader_stage_name(s->stage), s->v7.count[MALI_V7_DESC_TABLE_IMG],
                        MALI_V7_MAX_STAGE_IMG_ENTRIES);
 
-   s->info.ubo_count = s->v7.count[MALI_V7_DESC_TABLE_UBO] + s->v7.dyn_ubo_count;
+   s->info.ubo_count = s->v7.count[MALI_V7_DESC_TABLE_UBO] + s->v7.dyn_ubo_count +
+                       (PAN_ARCH == 5 && s->fau.total_count);
    s->info.texture_count = s->v7.count[MALI_V7_DESC_TABLE_TEXTURE];
    s->info.sampler_count = s->v7.count[MALI_V7_DESC_TABLE_SAMPLER];
    if (s->v7.direct_set >= 0) {
@@ -2646,11 +3388,18 @@ v7_fixup_info(struct mali_device *dev, const nir_shader *nir, struct mali_shader
    }
 
    if (s->stage == MESA_SHADER_VERTEX) {
+#if PAN_ARCH == 5
+      /* gl_VertexID and gl_InstanceID are attributes 16 and 17. */
+      s->info.attribute_count = PAN_MAX_ATTRIBUTE;
+#else
       const uint32_t generic =
          (s->info.attributes_read & VERT_BIT_GENERIC_ALL) >> VERT_ATTRIB_GENERIC0;
       s->info.attribute_count = util_last_bit(generic);
+#endif
+#if PAN_ARCH != 5
       /* bi_should_idvs() honours no_idvs (shader_compile). */
       assert(!s->info.vs.idvs && !s->info.vs.secondary_enable);
+#endif
    } else {
       s->info.attribute_count = 0;
    }
@@ -2658,7 +3407,7 @@ v7_fixup_info(struct mali_device *dev, const nir_shader *nir, struct mali_shader
     * shader, from 0 elsewhere (panvk_compile_nir). */
    if (s->v7.count[MALI_V7_DESC_TABLE_IMG])
       s->info.attribute_count = s->v7.count[MALI_V7_DESC_TABLE_IMG] +
-                                (s->stage == MESA_SHADER_VERTEX ? MALI_MAX_VS_ATTRIBS : 0);
+                                (s->stage == MESA_SHADER_VERTEX ? MALI_VS_IMG_ATTRIB_BASE : 0);
    return VK_SUCCESS;
 }
 #endif /* PAN_ARCH < 9 */
@@ -3109,7 +3858,7 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
       NIR_PASS(_, nir, mali_nir_lower_input_attachment_loads, PAN_ARCH,
                state, &s->fs.input_attachment_read);
 
-#if PAN_ARCH < 9
+#if PAN_ARCH < 9 && PAN_ARCH >= 6
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, v7_stencil_tile_conv,
                nir_metadata_control_flow, NULL);
 #endif
@@ -3149,6 +3898,39 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
       NIR_PASS(_, nir, nir_opt_move_discards_to_top);
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
+#if PAN_ARCH == 5
+      /* An internal shader has no vertex shader to link against. */
+      if (!inputs.varying_layout) {
+         pan_varying_collect_formats(&varying_layout, nir, inputs.arch, false);
+         pan_build_varying_layout_compact(&varying_layout, nir, inputs.arch);
+         inputs.varying_layout = &varying_layout;
+      }
+      if (nir->info.stage == MESA_SHADER_FRAGMENT)
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, v5_lower_fine_coarse_derivs,
+                  nir_metadata_all, NULL);
+      /* Midgard has no sample mask output: run per sample and discard the
+       * samples the shader's mask leaves out. */
+      if (nir->info.stage == MESA_SHADER_FRAGMENT)
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, v5_lower_sample_mask_write,
+                  nir_metadata_none, NULL);
+      /* Midgard writes colour outputs itself; only formats it can't convert
+       * in hardware need the output rewritten (panfrost_shader_compile). */
+      if ((state && state->rp) || info->v5_rt_formats) {
+         enum pipe_format rt_formats[8] = {PIPE_FORMAT_NONE};
+         if (state && state->rp) {
+            for (unsigned i = 0; i < MIN2(state->rp->color_attachment_count, 8); i++)
+               rt_formats[i] = vk_format_to_pipe_format(state->rp->color_attachment_formats[i]);
+         } else {
+            for (unsigned i = 0; i < 8; i++)
+               rt_formats[i] = info->v5_rt_formats[i];
+         }
+         NIR_PASS(_, nir, pan_nir_lower_framebuffer, rt_formats,
+                  pan_raw_format_mask_midgard(rt_formats), 0,
+                  midgard_get_quirks(mali_device_physical(dev)->model->gpu_prod_id) &
+                     MIDGARD_BROKEN_BLEND_LOADS);
+      }
+      break;
+#else
       /* Blend descriptors become driver-provided FAU values
        * (load_blend_descriptor_pan -> fs.blend_descs); on v7 the BLEND
        * instructions read them from the hardware's blend FAU slots
@@ -3168,6 +3950,7 @@ MALI_PER_ARCH(shader_compile)(struct mali_device *dev,
                                          BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK))))
          place_atest_early(nir);
       break;
+#endif /* PAN_ARCH == 5 */
 
    case MESA_SHADER_COMPUTE: {
       s->desc.driver_table_prefix = 0;

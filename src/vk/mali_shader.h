@@ -55,6 +55,12 @@ struct vk_pipeline_robustness_state;
 
 #define MALI_MAX_RTS 8
 #define MALI_MAX_VS_ATTRIBS 16
+#ifdef PAN_ARCH
+/* The first of a vertex shader's image attributes: behind the vertex
+ * attributes and, on Midgard, behind gl_VertexID and gl_InstanceID
+ * (attributes 16 and 17, PAN_VERTEX_ID). */
+#define MALI_VS_IMG_ATTRIB_BASE (PAN_ARCH == 5 ? MALI_MAX_VS_ATTRIBS + 2 : MALI_MAX_VS_ATTRIBS)
+#endif
 #define MALI_MAX_PUSH_CONSTANTS_SIZE 256
 #define MALI_FAU_WORD_SIZE 8
 #define MALI_FAU_WORD_COUNT 64
@@ -173,6 +179,11 @@ static_assert(sizeof(((struct mali_graphics_sysvals *)NULL)->v7_desc) ==
 /* The push-constant base that marks system values until the FAU packing
  * gives everything its final offset (mali_shader.c); the v7 descriptor
  * lowering uses it too. */
+/* Midgard texel fetches with a computed index (mali_shader.c v5_txf_ladder):
+ * descriptor lowering marks them in backend_flags with the element count. */
+#define MALI_V5_TXF_LADDER_MARK 0x80000000u
+#define MALI_V5_TXF_LADDER_MAX  32
+
 #define MALI_SYSVALS_PUSH_CONST_BASE MALI_MAX_PUSH_CONSTANTS_SIZE
 
 /*
@@ -566,6 +577,7 @@ mali_shader_code_va(const struct mali_shader *s)
 /* The cache object operations, per arch (a v9 shader object uploads and
  * builds v9 SPDs); also the physical device's pipeline_cache_import_ops
  * entry. */
+extern const struct vk_pipeline_cache_object_ops mali_v5_shader_cache_ops;
 extern const struct vk_pipeline_cache_object_ops mali_v7_shader_cache_ops;
 extern const struct vk_pipeline_cache_object_ops mali_v9_shader_cache_ops;
 extern const struct vk_pipeline_cache_object_ops mali_v10_shader_cache_ops;
@@ -573,6 +585,7 @@ extern const struct vk_pipeline_cache_object_ops mali_v11_shader_cache_ops;
 extern const struct vk_pipeline_cache_object_ops mali_v12_shader_cache_ops;
 extern const struct vk_pipeline_cache_object_ops mali_v13_shader_cache_ops;
 /* NULL-terminated lists for vk_physical_device::pipeline_cache_import_ops. */
+extern const struct vk_pipeline_cache_object_ops *const mali_v5_pipeline_cache_import_ops[];
 extern const struct vk_pipeline_cache_object_ops *const mali_v7_pipeline_cache_import_ops[];
 extern const struct vk_pipeline_cache_object_ops *const mali_v9_pipeline_cache_import_ops[];
 extern const struct vk_pipeline_cache_object_ops *const mali_v10_pipeline_cache_import_ops[];
@@ -672,6 +685,8 @@ struct mali_shader_compile_info {
     * early depth/stencil and pixel kill unless it writes depth or
     * stencil: it gets no ATEST in that case, as panvk's frame shaders. */
    bool meta;
+   /* Midgard, an internal fragment shader: its targets' formats. */
+   const uint16_t *v5_rt_formats;
 };
 
 /* The fragment shader keeps its second colour output (location 0,

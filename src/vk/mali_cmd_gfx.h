@@ -327,6 +327,10 @@ struct mali_render_state {
    void *tiler_cpu;
    uint32_t td_count;
    uint32_t crc_rt_flags;           /* v10's CRC, see crc_fbd_flags */
+   /* Midgard: distance between the layers' polygon lists, and the layers
+    * something was tiled into (the others get a disabled tiler). */
+   uint32_t v5_list_stride;
+   BITSET_DECLARE(v5_layers_used, 256);
    uint64_t tsd;                    /* the pass's Local Storage descriptor */
    void *tsd_cpu;
    uint32_t tls_size;               /* largest per-thread TLS of the pass */
@@ -776,6 +780,11 @@ struct mali_meta_fs_key {
    uint8_t ms_log2;
    /* RESOLVE of depth and of stencil: the VkResolveModeFlagBits. */
    uint8_t z_mode, s_mode;
+#if PAN_ARCH == 5
+   /* Midgard packs some formats' outputs in the shader: the targets' formats
+    * (enum pipe_format). Filled by meta_fs_get. */
+   uint16_t v5_rt_format[8];
+#endif
 };
 
 /*

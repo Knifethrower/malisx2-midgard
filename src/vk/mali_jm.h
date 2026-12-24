@@ -54,8 +54,25 @@
 
 #include "kbase/kbase.h"
 
-#if !defined(PAN_ARCH) || (PAN_ARCH != 7 && PAN_ARCH != 9)
-#error "mali_jm.h is the job manager back half: build with PAN_ARCH=7 or 9"
+#if !defined(PAN_ARCH) || (PAN_ARCH != 5 && PAN_ARCH != 7 && PAN_ARCH != 9)
+#error "mali_jm.h is the job manager back half: build with PAN_ARCH=5, 7 or 9"
+#endif
+
+#if PAN_ARCH == 5
+/* The vertex count the tiler's hierarchy is sized for: the polygon list and
+ * the FBD have to agree on it. */
+#define MALI_V5_TILER_VERTEX_COUNT 4096
+/* A fixed tiler heap for now, no growth. */
+#define MALI_V5_TILER_HEAP_SIZE (32u << 20)
+struct mali_cmd_buffer;
+struct mali_render_state;
+bool mali_v5_fb_needs_preload(const struct mali_render_state *r);
+bool mali_v5_fb_preload(struct mali_cmd_buffer *cmd, struct mali_render_state *r);
+/* A Midgard texture table holds pointers to Texture descriptors. */
+#define MALI_TEX_TABLE_ENTRY_SIZE 8
+#include "pan_encoder.h"
+#else
+#define MALI_TEX_TABLE_ENTRY_SIZE pan_size(TEXTURE)
 #endif
 #include "genxml/gen_macros.h"
 
@@ -260,7 +277,15 @@ struct mali_jm_draw_tmpl {
 #define MALI_V7_VARY_BUF_GENERAL 0
 #define MALI_V7_VARY_BUF_POSITION 1
 #define MALI_V7_VARY_BUF_PSIZ 2
+#if PAN_ARCH == 5
+/* Midgard reads these as varyings with special buffers. */
+#define MALI_V5_VARY_BUF_FRAGCOORD 3
+#define MALI_V5_VARY_BUF_FACE 4
+#define MALI_V5_VARY_BUF_PNTCOORD 5
+#define MALI_V7_VARY_BUF_COUNT 6
+#else
 #define MALI_V7_VARY_BUF_COUNT 3
+#endif
 
 /*
  * The v7 descriptor tables of one stage of a draw or dispatch
@@ -278,6 +303,12 @@ struct mali_v7_desc_tables {
     * images' Attribute Buffer pairs, Texture and Sampler descriptors (a
     * dummy Sampler for a shader with textures and no sampler). */
    uint64_t tables[MALI_V7_DESC_TABLE_COUNT];
+#if PAN_ARCH == 5
+   /* Midgard always fills the tables on the CPU (mali_jm_desc_v7.c): the
+    * bound sets' mappings, and the images' Attribute descriptors. */
+   const void *sets_cpu[MALI_MAX_SETS];
+   void *img_attribs_cpu;
+#endif
    uint64_t img_attribs;                      /* the images' Attribute descriptors */
    uint64_t dyn_ssbos;                        /* the dynamic storage buffer table */
    uint64_t sets[MALI_MAX_SETS];              /* the bound sets' memory, 0 when unbound */
@@ -304,6 +335,9 @@ struct mali_v7_desc_tables {
  * below. A draw packs its two jobs from these and its own counts.
  */
 struct mali_jm_draw_tmpl {
+#if PAN_ARCH == 5
+   uint64_t v5_last_blend_pc; /* the last blend shader, for the RSD; 0 without */
+#endif
    /* Per pipeline (MALI_GFX_DIRTY_PIPELINE). */
    uint32_t prim0;          /* Primitive word 0 without the index type */
    uint32_t dcd0;           /* Draw word 0: the baked culling / front face / flat bits */
@@ -407,6 +441,7 @@ struct mali_jm_cmd {
    /* Bit i: pend_tiler[i] is an indirect draw's, linked as a Not Started
     * job that its patch job makes a Tiler job (or a Null job). */
    uint8_t pend_tiler_ns;
+   uint64_t v5_last_tsd; /* Midgard: the descriptor of the layer last tiled */
    bool tiler_defer;
    /* The varying arena of the indirect draws (mali_jm_cmd_draw_v7.c), from
     * the first one on; returned to the device at reset. */
@@ -702,6 +737,10 @@ struct nir_shader *MALI_PER_ARCH(build_index_minmax_nir)(struct mali_device *dev
  * (the blob gives each pass a chain of its own): each pass tiles into its
  * own tiler contexts, in chain order. The blob also runs jobs on different
  * tiler contexts in one run: a multiview draw's job per view.
+ *
+ * Midgard (arch 5) has no overlap: its tiler writes one polygon list per
+ * layer, whose header a Write Value job sets first, and takes its jobs in
+ * dependency order only, so every job of the run depends on the one before.
  */
 #if !UTIL_ARCH_LITTLE_ENDIAN
 #error "mali_jm_chain::tiler_deps has tiler_last in its low half"
@@ -720,6 +759,9 @@ mali_jm_chain_dep2(const struct mali_jm_chain *c)
 static inline void
 mali_jm_chain_tiler(struct mali_jm_chain *c, uint32_t index, uint32_t every)
 {
+#if PAN_ARCH == 5
+   every = 1;
+#endif
    if (likely(every == 1)) {
       c->tiler_deps = index | index << 16;
    } else if (++c->tiler_run >= every) {

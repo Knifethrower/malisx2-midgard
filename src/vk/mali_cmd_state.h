@@ -299,6 +299,23 @@ mali_compute_fau_sysval_offset(const struct mali_shader *cs, unsigned off)
       rank += BITSET_TEST(cs->fau.used_sysvals, i);
    return rank * MALI_FAU_WORD_SIZE + off % MALI_FAU_WORD_SIZE;
 }
+#if PAN_ARCH == 5
+/* Midgard reads the FAU block as a uniform buffer, the last in the table
+ * (mali_shader.c v5_push_to_ubo). Every job that runs a shader needs it. */
+static inline void
+mali_v5_fau_ubo(const struct mali_shader *s, const struct mali_v7_desc_tables *t, uint64_t fau)
+{
+   if (!s->fau.total_count)
+      return;
+   const uint32_t last = s->v7.count[MALI_V7_DESC_TABLE_UBO] + s->v7.dyn_ubo_count;
+   pan_cast_and_pack((uint8_t *)t->tables_cpu[MALI_V7_DESC_TABLE_UBO] +
+                        last * pan_size(UNIFORM_BUFFER),
+                     UNIFORM_BUFFER, cfg) {
+      cfg.entries = DIV_ROUND_UP(s->fau.total_count * 8, 16);
+      cfg.pointer = fau;
+   }
+}
+#endif
 
 #if PAN_ARCH >= 9
 /*
@@ -588,6 +605,7 @@ mali_gfx_fill_sysvals(struct mali_cmd_buffer *cmd, struct mali_graphics_sysvals 
       const uint32_t idx = ial->color_map[i] + 1;
       if (idx >= MALI_INPUT_ATTACHMENT_MAP_SIZE)
          continue;
+#if PAN_ARCH >= 6
       struct mali_internal_conversion_packed conv;
       pan_pack(&conv, INTERNAL_CONVERSION, cfg) {
          cfg.memory_format =
@@ -603,13 +621,14 @@ mali_gfx_fill_sysvals(struct mali_cmd_buffer *cmd, struct mali_graphics_sysvals 
       }
       sv->iam[idx].target = MALI_COLOR_ATTACHMENT(i);
       sv->iam[idx].conversion = conv.opaque[0];
+#endif /* PAN_ARCH >= 6 */
    }
    if (ial->depth_att != MESA_VK_ATTACHMENT_UNUSED) {
       uint32_t idx = ial->depth_att == MESA_VK_ATTACHMENT_NO_INDEX ? 0 : ial->depth_att + 1;
       if (idx < MALI_INPUT_ATTACHMENT_MAP_SIZE) {
          sv->iam[idx].target = MALI_ZS_ATTACHMENT;
          sv->iam[idx].conversion = 0;
-#if PAN_ARCH < 9
+#if PAN_ARCH < 9 && PAN_ARCH >= 6
          /* v7 needs the depth format in the conversion; a zero one
           * faults with INVALID_INSTR_ENC (panvk prepare_iam_sysvals). */
          if (r->desc.z.image) {
@@ -987,7 +1006,11 @@ mali_gfx_blend_shader_for(struct mali_cmd_buffer *cmd, const struct mali_graphic
    const unsigned samples = r->desc.rt[i].image->vk.samples;
 
    uint64_t addr = 0;
-   if (p->blend_shader[i].addr && p->blend_shader[i].format == format &&
+   /* Midgard inlines the blend constants, so a shader per value. */
+   const bool inline_constants =
+      PAN_ARCH == 5 &&
+      (p->bind.dynamic ? &cmd->gfx.draw.dyn_baked : &p->baked)->blend[i].constant_mask;
+   if (!inline_constants && p->blend_shader[i].addr && p->blend_shader[i].format == format &&
        p->blend_shader[i].samples == samples) {
       /* Compiled with the pipeline for this target's format and samples. */
       addr = p->blend_shader[i].addr;
@@ -995,6 +1018,9 @@ mali_gfx_blend_shader_for(struct mali_cmd_buffer *cmd, const struct mali_graphic
       struct mali_blend_shader_key key;
       MALI_PER_ARCH(blend_shader_key_init)(&key, mali_gfx_cur_baked(cmd, p), i, format, samples,
                                            &p->fs->info);
+      if (inline_constants)
+         memcpy(key.constants, cmd->vk.dynamic_graphics_state.cb.blend_constants,
+                sizeof(key.constants));
       if (MALI_PER_ARCH(blend_shader_get)(cmd->dev, &key, &addr) != VK_SUCCESS) {
          static bool warned;
          if (!warned) {
@@ -1008,7 +1034,7 @@ mali_gfx_blend_shader_for(struct mali_cmd_buffer *cmd, const struct mali_graphic
    /* The descriptor holds 32 bits of the address; the fragment shader's
     * jump supplies the rest. */
    assert(addr >> 32 == p->fs->code.gpu_va >> 32);
-   assert(!(addr & 15));
+   assert(PAN_ARCH == 5 || !(addr & 15));
    return addr;
 }
 
@@ -1694,6 +1720,37 @@ mali_gfx_build_zsd(struct mali_cmd_buffer *cmd, const struct mali_gfx_baked *dbk
 /* ---------------------------------------------------------------------- */
 /* Render pass                                                             */
 
+#if PAN_ARCH == 5
+/* Midgard's Write Value has no immediates. Availability and event words only
+ * need to be non-zero, and a system timestamp always is. */
+#define MALI_WRITE_VALUE_TYPE_IMMEDIATE_64 MALI_WRITE_VALUE_TYPE_SYSTEM_TIMESTAMP
+
+/* Midgard has one framebuffer descriptor per layer, this far apart. */
+#define MALI_V5_FBD_STRIDE                                                                         \
+   ALIGN_POT(pan_size(FRAMEBUFFER) + pan_size(ZS_CRC_EXTENSION) +                                  \
+                MALI_MAX_RTS * pan_size(RENDER_TARGET),                                            \
+             64)
+
+/* The tagged descriptor pointer the jobs of layer `layer` carry. */
+static inline uint64_t
+mali_v5_layer_tsd(const struct mali_render_state *r, uint32_t layer)
+{
+   return r->tsd + (uint64_t)layer * MALI_V5_FBD_STRIDE;
+}
+
+/* A Midgard job chain that tiles into several polygon lists leaves the last
+ * one unfinished (the fragment job faults on it), so a chain tiles into one:
+ * another layer, or another pass in the same batch, starts a new chain. */
+static inline void
+mali_v5_pass_select_layer(struct mali_cmd_buffer *cmd, uint32_t layer)
+{
+   const uint64_t tsd = mali_v5_layer_tsd(&cmd->gfx.render, layer);
+   if (cmd->jm.v5_last_tsd != tsd && cmd->jm.v5_last_tsd && cmd->jm.cur.vtc.jobs)
+      mali_jm_cmd_pass_split(cmd);
+   cmd->jm.v5_last_tsd = tsd;
+}
+#endif
+
 /* The pass's Local Storage descriptor, allocated on first use and filled
  * at the end of the pass (mali_fb_fill_tsd). */
 static inline bool
@@ -1701,10 +1758,27 @@ mali_fb_alloc_tsd(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
 {
    if (r->tsd)
       return true;
-   struct mali_ptr p = mali_cmd_alloc(cmd, pan_size(LOCAL_STORAGE), 64);
+#if PAN_ARCH == 5
+   /* Midgard's Local Storage is the head of the framebuffer descriptor, and
+    * vertex and tiler jobs point at it, so it exists before the pass ends. */
+   const uint64_t tsd_size = (uint64_t)MAX2(r->desc.layer_count, 1) * MALI_V5_FBD_STRIDE;
+#else
+   const uint64_t tsd_size = pan_size(LOCAL_STORAGE);
+#endif
+   struct mali_ptr p = mali_cmd_alloc(cmd, tsd_size, 64);
    if (!p.cpu)
       return false;
+#if PAN_ARCH == 5
+   /* Jobs name the FBD by a tagged pointer (panfrost: "a necessary lie"). */
+   struct mali_framebuffer_pointer_packed tagged;
+   pan_pack(&tagged, FRAMEBUFFER_POINTER, cfg) {
+      cfg.pointer = p.gpu;
+      cfg.render_target_count = 1;
+   }
+   r->tsd = *(uint64_t *)tagged.opaque;
+#else
    r->tsd = p.gpu;
+#endif
    r->tsd_cpu = p.cpu;
    return true;
 }

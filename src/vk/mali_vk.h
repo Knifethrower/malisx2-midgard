@@ -274,6 +274,10 @@ struct mali_meta_indirect_push {
  * name nothing to patch. v9 uses the fields up to attr_stride.
  */
 #define MALI_IDRAW_MAX_ATTRIBS 16
+/* The varying buffers that take memory: the general, position and point size
+ * ones. Midgard's table has more behind them (MALI_V7_VARY_BUF_COUNT), which
+ * are special values of the hardware. */
+#define MALI_IDRAW_VARY_BUFS 3
 struct mali_jm_idraw_rec {
    uint64_t cmd;            /* the VkDraw(Indexed)IndirectCommand */
    uint64_t count;          /* the draw count (indirect count draws), else 0 */
@@ -307,13 +311,16 @@ struct mali_jm_idraw_rec {
    uint32_t pot_mask;       /* bindings packed 1D POT Divisor (per instance) */
    uint32_t pot_shift[MALI_IDRAW_MAX_ATTRIBS];   /* log2 of their divisor */
    uint64_t vary_bufs;      /* the varying Attribute Buffers */
-   uint32_t vary_stride[3];
-   uint32_t vary_max[3];    /* the most vertices that fit the arena at that stride */
+   uint32_t vary_stride[MALI_IDRAW_VARY_BUFS];
+   uint32_t vary_max[MALI_IDRAW_VARY_BUFS];    /* the most vertices that fit the arena at that stride */
    uint64_t arena;          /* the varying arena: header, then arena_size bytes */
    uint32_t arena_size;
    uint32_t prim_verts;     /* vertices per primitive: 1, 2 or 3 */
    uint32_t inv1;           /* Invocation word 1 without the Workgroups Z shift */
    uint32_t writes_psiz;
+   /* Midgard: the gl_VertexID and gl_InstanceID Attribute
+    * Buffers' index in attrib_bufs, which an instanced draw rewrites. */
+   uint32_t v5_special;
 };
 
 /* The header of a v7 command buffer's varying arena (mali_jm_cmd_draw_v7.c):
@@ -390,6 +397,12 @@ struct mali_tls_buf {
 
 struct mali_device {
    struct vk_device vk;
+
+   /* On Midgard, the driver's own command entry points
+    * (vk.command_dispatch_table): secondary command buffers are recorded
+    * into Mesa's vk_cmd_queue and replayed into the primary by
+    * vkCmdExecuteCommands; primaries call these. Unused elsewhere. */
+   struct vk_device_dispatch_table cmd_dispatch;
 
    /* This device's kbase context (a VkDevice owns one, as in the blob). */
    struct mali_kbase *kbase;
@@ -556,11 +569,13 @@ MALI_PER_JM_ARCH_DECL(VkResult, queue_init, (struct mali_device *dev, struct mal
 MALI_PER_JM_ARCH_DECL(void, queue_finish, (struct mali_device *dev, struct mali_queue *queue));
 MALI_PER_JM_ARCH_DECL(VkResult, queue_submit,
                       (struct vk_queue *vkq, struct vk_queue_submit *submit));
+extern const struct vk_command_buffer_ops mali_v5_cmd_buffer_ops;
 extern const struct vk_command_buffer_ops mali_v7_cmd_buffer_ops;
 extern const struct vk_command_buffer_ops mali_v9_cmd_buffer_ops;
 /* lineWidthRange's maximum where wideLines is offered (panvk's). */
 #define MALI_MAX_LINE_WIDTH 7.9921875f
 
+extern const struct vk_sync_type mali_v5_sync_type;
 extern const struct vk_sync_type mali_v7_sync_type;
 extern const struct vk_sync_type mali_v9_sync_type;
 extern const struct vk_sync_type mali_v10_sync_type;
@@ -570,6 +585,7 @@ extern const struct vk_sync_type mali_v13_sync_type;
 
 /* Each arch's sync types, binary first and then the timeline semaphore type
  * wrapped around it (mali_sync.c); the physical device picks by arch. */
+const struct vk_sync_type *const *mali_v5_sync_types(void);
 const struct vk_sync_type *const *mali_v7_sync_types(void);
 const struct vk_sync_type *const *mali_v9_sync_types(void);
 const struct vk_sync_type *const *mali_v10_sync_types(void);
@@ -577,6 +593,7 @@ const struct vk_sync_type *const *mali_v11_sync_types(void);
 const struct vk_sync_type *const *mali_v12_sync_types(void);
 const struct vk_sync_type *const *mali_v13_sync_types(void);
 /* The same without sync-file import/export, for kernels without sync files. */
+const struct vk_sync_type *const *mali_v5_sync_types_no_sync_file(void);
 const struct vk_sync_type *const *mali_v7_sync_types_no_sync_file(void);
 const struct vk_sync_type *const *mali_v9_sync_types_no_sync_file(void);
 const struct vk_sync_type *const *mali_v10_sync_types_no_sync_file(void);
@@ -642,6 +659,10 @@ mali_diag_should_log(uint32_t *counter, uint32_t *n)
 typedef void(VKAPI_PTR *PFN_vkCmdSetIndexRangeMALISX2)(VkCommandBuffer commandBuffer,
                                                       uint32_t firstIndex, uint32_t indexCount,
                                                       uint32_t minIndex, uint32_t maxIndex);
+VKAPI_ATTR void VKAPI_CALL mali_v5_CmdSetIndexRangeMALISX2(VkCommandBuffer commandBuffer,
+                                                           uint32_t firstIndex,
+                                                           uint32_t indexCount,
+                                                           uint32_t minIndex, uint32_t maxIndex);
 VKAPI_ATTR void VKAPI_CALL mali_v7_CmdSetIndexRangeMALISX2(VkCommandBuffer commandBuffer,
                                                            uint32_t firstIndex,
                                                            uint32_t indexCount,

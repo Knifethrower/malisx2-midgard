@@ -48,6 +48,18 @@
  * blend shader under multisampling (mali_jm_cmd_draw_v7.c). */
 #define MALI_V7_RSD_MULTISAMPLE_MISC_WORD 8
 
+#if PAN_ARCH == 5
+/* Midgard: no preload or message words; Mesa packs what there is. */
+#include "pan_shader.h"
+
+static inline void
+mali_v7_rsd_shader(const struct pan_shader_info *info, uint64_t code,
+                   struct MALI_RENDERER_STATE *rsd)
+{
+   pan_shader_prepare_rsd(info, code, rsd);
+}
+#else
+
 /* pan_blend.c get_register_format: the register file format of a colour
  * type (8-bit types use 16-bit registers). Any other type, such as 0 for
  * a colour output the fragment shader does not write, takes F32. */
@@ -177,5 +189,6 @@ mali_v7_rsd_shader(const struct pan_shader_info *info, uint64_t code,
       assert(!info->vs.secondary_enable);
    }
 }
+#endif /* PAN_ARCH == 5 */
 
 #endif

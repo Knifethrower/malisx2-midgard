@@ -284,18 +284,20 @@ dispatch(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
    uint64_t rsd = cs->spd[MALI_SPD_MAIN];
    if (texture_count) {
       assert(!desc && !cs->desc.used_set_mask && !cs->v7.map_count);
-      struct mali_ptr tex = mali_cmd_alloc(cmd, (uint64_t)texture_count * pan_size(TEXTURE), 64);
+      struct mali_ptr tex = mali_cmd_alloc(cmd, (uint64_t)texture_count * MALI_TEX_TABLE_ENTRY_SIZE, 64);
       struct mali_ptr samp = mali_cmd_alloc(cmd, pan_size(SAMPLER), 64);
       struct mali_ptr state =
          mali_cmd_alloc(cmd, pan_size(RENDERER_STATE), pan_alignment(RENDERER_STATE));
       if (!tex.cpu || !samp.cpu || !state.cpu)
          return;
       for (unsigned i = 0; i < texture_count; i++)
-         memcpy((uint8_t *)tex.cpu + i * pan_size(TEXTURE), textures[i], pan_size(TEXTURE));
+         memcpy((uint8_t *)tex.cpu + i * MALI_TEX_TABLE_ENTRY_SIZE, textures[i], MALI_TEX_TABLE_ENTRY_SIZE);
       pan_cast_and_pack(samp.cpu, SAMPLER, cfg) {
          cfg.seamless_cube_map = false;
          cfg.normalized_coordinates = false;
+#if PAN_ARCH >= 6
          cfg.clamp_integer_array_indices = false;
+#endif
          cfg.minify_nearest = true;
          cfg.magnify_nearest = true;
       }
@@ -315,9 +317,13 @@ dispatch(struct mali_cmd_buffer *cmd, const struct mali_shader *cs,
    const uint64_t tsd = mali_compute_tsd(cmd, cs, &tp, indirect ? NULL : groups);
    if (vk_command_buffer_has_error(&cmd->vk) || !tsd || (cs->fau.total_count && !fau))
       return;
+#if PAN_ARCH == 5
+   mali_v5_fau_ubo(cs, &tables, fau);
+#else
    /* The RSD's preload.uniform_count is the shader's FAU word count; the
     * block built here has as many words. */
    assert(cs->fau.total_count == DIV_ROUND_UP(cs->info.fau.count, 2));
+#endif
 
    struct mali_jm_chain *c =
       chain ? chain : xfer ? mali_jm_cmd_vtc_transfer(cmd) : mali_jm_cmd_vtc(cmd);
@@ -460,6 +466,9 @@ MALI_PER_ARCH(jm_cmd_meta_job)(struct mali_cmd_buffer *cmd, struct mali_jm_chain
       return false;
    /* An internal shader reads no descriptor set: nothing to copy. */
    assert(!cs->desc.used_set_mask && !cs->v7.map_count);
+#if PAN_ARCH == 5
+   mali_v5_fau_ubo(cs, &tables, fau);
+#endif
    struct mali_ptr job =
       mali_jm_cmd_add_job(cmd, c, MALI_JOB_TYPE_COMPUTE, pan_size(COMPUTE_JOB), barrier, dep1);
    if (!job.cpu)

@@ -148,6 +148,20 @@ build_meta_nir(struct mali_device *dev, enum mali_meta_shader m)
    return b.shader;
 }
 
+/* A 64-bit store. Midgard writes the low word to both halves of one, so it
+ * gets two 32-bit stores. */
+static void
+store_global64(nir_builder *b, nir_def *v, nir_def *addr)
+{
+#if PAN_ARCH == 5
+   nir_store_global(b, nir_u2u32(b, v), addr, .write_mask = 1, .align_mul = 4);
+   nir_store_global(b, nir_u2u32(b, nir_ushr_imm(b, v, 32)), nir_iadd_imm(b, addr, 4),
+                    .write_mask = 1, .align_mul = 4);
+#else
+   nir_store_global(b, v, addr, .write_mask = 1, .align_mul = 8);
+#endif
+}
+
 #define QPUSH(b, field, bits)                                                  \
    nir_load_push_constant(b, 1, bits, nir_imm_int(b, offsetof(struct meta_query_push, field)), \
                           .base = 0, .range = sizeof(struct meta_query_push))
@@ -200,7 +214,7 @@ MALI_PER_ARCH(build_query_copy_nir)(struct mali_device *dev, unsigned reports)
                                                 .align_mul = 8));
          }
          nir_push_if(&b, wide);
-         nir_store_global(&b, v, dst_addr, .write_mask = 1, .align_mul = 8);
+         store_global64(&b, v, dst_addr);
          nir_push_else(&b, NULL);
          nir_store_global(&b, nir_u2u32(&b, nir_umin(&b, v, nir_imm_int64(&b, UINT32_MAX))),
                           dst_addr, .write_mask = 1, .align_mul = 4);
@@ -211,8 +225,7 @@ MALI_PER_ARCH(build_query_copy_nir)(struct mali_device *dev, unsigned reports)
       nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, flags, VK_QUERY_RESULT_WITH_AVAILABILITY_BIT), 0));
       {
          nir_push_if(&b, wide);
-         nir_store_global(&b, nir_b2i64(&b, avail), nir_iadd_imm(&b, dst_addr, 8),
-                          .write_mask = 1, .align_mul = 8);
+         store_global64(&b, nir_b2i64(&b, avail), nir_iadd_imm(&b, dst_addr, 8));
          nir_push_else(&b, NULL);
          nir_store_global(&b, nir_b2i32(&b, avail), nir_iadd_imm(&b, dst_addr, 4),
                           .write_mask = 1, .align_mul = 4);
@@ -944,7 +957,7 @@ MALI_PER_ARCH(CmdCopyQueryPoolResultsToMemoryKHR)(VkCommandBuffer commandBuffer,
                              (queryCount - 1) * pDstRange->stride + per_query);
 #endif
 
-#if PAN_ARCH < 9
+#if PAN_ARCH >= 6 && PAN_ARCH < 9
    /* The compute copy waits on the vtc slot for the fragment work that set
     * the queries (cmd_query_fence), and every later vtc atom behind it: on
     * the fragment side it follows that work in the slot order and holds up

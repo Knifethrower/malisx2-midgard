@@ -242,7 +242,15 @@ transfer_pass(struct mali_cmd_buffer *cmd, const struct mali_render_desc *d)
    MALI_PER_ARCH(cmd_render_begin)(cmd, d);
    MALI_PER_ARCH(cmd_render_end)(cmd);
 #if PAN_ARCH < 10
+   /* Midgard too: its quad's Tiler job stays in the same batch, ahead of the
+    * fragment job, and a later transfer barrier must still wait for the
+    * fragment job (copies after several resolves raced them). */
    mali_jm_cmd_mark_frag_transfer(cmd);
+#endif
+#if PAN_ARCH == 5
+   /* The next region's quad reads this pass's writes back as a texture; the
+    * kernel cleans and invalidates the caches between batches. */
+   mali_jm_cmd_batch_close(cmd);
 #endif
 }
 
@@ -463,7 +471,7 @@ oom:
    vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 }
 
-#if PAN_ARCH < 9
+#if PAN_ARCH >= 6 && PAN_ARCH < 9 /* not Midgard: it keeps the compute copy */
 /*
  * v7: an image -> buffer copy out of a plane a render pass writes (colour
  * or depth/stencil attachment), done by a fragment-side pass over the
@@ -963,7 +971,7 @@ MALI_PER_ARCH(CmdCopyBufferToImage2)(VkCommandBuffer commandBuffer, const VkCopy
       const uint32_t w = DIV_ROUND_UP(r->imageExtent.width, d.block_w);
       const uint32_t h = DIV_ROUND_UP(r->imageExtent.height, d.block_h);
       const uint32_t layers = subresource_layers(&img->vk, &r->imageSubresource, &r->imageExtent);
-#if PAN_ARCH < 9
+#if PAN_ARCH >= 6 && PAN_ARCH < 9
       if (copy_to_image_frag(cmd, img, r->imageSubresource.mipLevel, &s, &d, dx, dy, w, h,
                              layers))
          continue;
@@ -1009,7 +1017,7 @@ MALI_PER_ARCH(CmdCopyImageToBuffer2)(VkCommandBuffer commandBuffer, const VkCopy
                                       (uint64_t)(h - 1) * d.row_stride +
                                       (uint64_t)w * d.block_bytes);
 #endif
-#if PAN_ARCH < 9
+#if PAN_ARCH >= 6 && PAN_ARCH < 9
       if (copy_to_buffer_rt(cmd, img, aspect_plane(img, r->imageSubresource.aspectMask),
                             r->imageSubresource.mipLevel, r->imageSubresource.baseArrayLayer, sx,
                             sy, &s, &d, w, h, layers))
@@ -1354,7 +1362,9 @@ blit_layers_v7(struct mali_cmd_buffer *cmd, const struct mali_image *src,
       cfg.normalized_coordinates = true;
       cfg.minify_nearest = nearest;
       cfg.magnify_nearest = nearest;
+#if PAN_ARCH >= 6
       cfg.clamp_integer_array_indices = true;
+#endif
    }
 
    const struct mali_render_blit blit = {
@@ -1485,7 +1495,9 @@ MALI_PER_ARCH(CmdBlitImage2)(VkCommandBuffer commandBuffer, const VkBlitImageInf
          cfg.normalized_coordinates = true;
          cfg.minify_nearest = nearest;
          cfg.magnify_nearest = nearest;
+#if PAN_ARCH >= 6
          cfg.clamp_integer_array_indices = true;
+#endif
       }
 
       const struct mali_render_blit blit = {

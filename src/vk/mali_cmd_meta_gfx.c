@@ -59,6 +59,7 @@
 #include "panfrost/compiler/pan_compiler.h"
 #include "panfrost/compiler/pan_nir.h"
 
+#include "mali_blend.h"
 #include "mali_descriptor_set.h"
 #include "mali_image.h"
 #include "mali_vk.h"
@@ -398,12 +399,21 @@ build_fs(struct mali_device *dev, const struct mali_meta_fs_key *key)
       "mali_meta_fs");
    nir_builder *b = &bld;
 
+#if PAN_ARCH == 5
+   /* Midgard reads it as a varying with a special buffer. */
+   nir_variable *fc_var =
+      nir_variable_create(b->shader, nir_var_shader_in, glsl_vec4_type(), "fragcoord");
+   fc_var->data.location = VARYING_SLOT_POS;
+   nir_def *fc = nir_load_var(b, fc_var);
+#else
    nir_def *fc = nir_load_frag_coord(b);
+#endif
    nir_def *pos = nir_trim_vector(b, fc, 2);
 #if PAN_ARCH < 9
    /* The linear-buffer framebuffer of COPY_OUT starts at pixel (0, 0).
-    * Its texture path can use the preloaded unsigned pixel coordinates. */
-   const bool pixel_copy = key->rt_op[0] == MALI_META_FS_COPY_OUT && key->copy_src_tex &&
+    * Its texture path can use the preloaded unsigned pixel coordinates
+    * (Midgard has none). */
+   const bool pixel_copy = PAN_ARCH >= 6 && key->rt_op[0] == MALI_META_FS_COPY_OUT && key->copy_src_tex &&
                            !key->copy_src_fmt;
    nir_def *xy = pixel_copy ? nir_u2u32(b, nir_load_pixel_coord(b)) : nir_f2i32(b, pos);
    if (pixel_copy)
@@ -642,6 +652,16 @@ MALI_PER_ARCH(meta_fs_get)(struct mali_cmd_buffer *cmd, const struct mali_meta_f
    struct mali_device *dev = cmd->dev;
    struct mali_shader *s = NULL;
 
+#if PAN_ARCH == 5
+   struct mali_meta_fs_key with_formats = *key;
+   const struct mali_render_state *pass = &cmd->gfx.render;
+   for (unsigned i = 0; i < 8; i++) {
+      with_formats.v5_rt_format[i] =
+         i < pass->desc.rt_count && pass->desc.rt[i].image ? pass->desc.rt[i].format : 0;
+   }
+   key = &with_formats;
+#endif
+
    simple_mtx_lock(&dev->meta_lock);
    if (!dev->meta_gfx)
       dev->meta_gfx = calloc(1, sizeof(struct mali_meta_gfx));
@@ -676,6 +696,9 @@ MALI_PER_ARCH(meta_fs_get)(struct mali_cmd_buffer *cmd, const struct mali_meta_f
          .nir = nir,
          .rs = &rs,
          .meta = true,
+#if PAN_ARCH == 5
+         .v5_rt_formats = key->v5_rt_format,
+#endif
       };
       blake3_hash hash;
       struct mesa_blake3 h;
@@ -743,6 +766,54 @@ MALI_PER_ARCH(cmd_pack_plane_texture)(struct mali_cmd_buffer *cmd, const struct 
  * and scissor per job (mali_v7_cmd_meta_quads).
  */
 
+#if PAN_ARCH == 5
+/* The Blend descriptors behind the RSD. *last_blend_pc: the last blend
+ * shader, which the RSD names too, 0 without one. */
+static bool
+v5_meta_blends(struct mali_cmd_buffer *cmd, const struct mali_render_state *r,
+               const struct mali_meta_fs_key *key, void *out, uint64_t *last_blend_pc)
+{
+   *last_blend_pc = 0;
+   for (unsigned i = 0; i < r->rt_count; i++) {
+      void *o = (uint8_t *)out + i * pan_size(BLEND);
+      const bool written = i < MALI_MAX_RTS && key->rt_op[i] != MALI_META_FS_NONE &&
+                           i < r->desc.rt_count && r->desc.rt[i].image;
+      if (!written) {
+         pan_cast_and_pack(o, BLEND, cfg) {
+            cfg.enable = false;
+         }
+         continue;
+      }
+      /* Midgard needs a blend shader for a format it can't convert in
+       * hardware, even for an opaque store (panfrost_get_blend). */
+      const enum pipe_format fmt = r->desc.rt[i].format;
+      if (!GENX(pan_blendable_format_from_pipe_format)(fmt)->internal) {
+         struct mali_blend_shader_key bkey;
+         uint64_t pc = 0;
+         memset(&bkey, 0, sizeof(bkey));
+         bkey.format = fmt;
+         bkey.rt = i;
+         bkey.nr_samples = r->samples;
+         bkey.eq.color_mask = 0xf;
+         VkResult res = MALI_PER_ARCH(blend_shader_get)(cmd->dev, &bkey, &pc);
+         if (res != VK_SUCCESS) {
+            vk_command_buffer_set_error(&cmd->vk, res);
+            return false;
+         }
+         pan_cast_and_pack(o, BLEND, cfg) {
+            cfg.srgb = util_format_is_srgb(fmt);
+            cfg.round_to_fb_precision = true;
+            cfg.blend_shader = true;
+            cfg.shader_pc = pc;
+         }
+         *last_blend_pc = pc;
+         continue;
+      }
+      MALI_PER_ARCH(pack_opaque_blend)(fmt, i, o);
+   }
+   return true;
+}
+#else
 /* Opaque for the targets written, off for the rest (panvk fill_bds, gallium
  * pan_preload_emit_blend). */
 static void
@@ -772,6 +843,7 @@ v7_meta_blends(const struct mali_render_state *r, const struct mali_meta_fs_key 
       memcpy(o, &b, sizeof(b));
    }
 }
+#endif
 
 /* pan_preload_emit_rsd at PAN_ARCH 7, with the blends behind it. The
  * texture and sampler counts are this draw's: the shader info counts
@@ -785,6 +857,11 @@ v7_meta_rsd(struct mali_cmd_buffer *cmd, const struct mali_shader *fs,
                                       pan_alignment(RENDERER_STATE));
    if (!m.cpu)
       return 0;
+#if PAN_ARCH == 5
+   uint64_t last_blend_pc;
+   if (!v5_meta_blends(cmd, r, key, (uint8_t *)m.cpu + pan_size(RENDERER_STATE), &last_blend_pc))
+      return 0;
+#endif
 
    const bool zs = key->z_op != MALI_META_FS_NONE || key->s_op != MALI_META_FS_NONE;
    pan_cast_and_pack(m.cpu, RENDERER_STATE, cfg) {
@@ -809,6 +886,14 @@ v7_meta_rsd(struct mali_cmd_buffer *cmd, const struct mali_shader *fs,
       cfg.stencil_front.mask = 0xff;
       cfg.stencil_back = cfg.stencil_front;
 
+#if PAN_ARCH == 5
+      cfg.properties.force_early_z = !zs;
+      /* A blend shader shares the registers (panfrost: at least 8). */
+      cfg.properties.work_register_count =
+         MAX2(fs->info.work_reg_count, last_blend_pc ? 8 : 0);
+      /* 0 is "never": Midgard's alpha test would kill every fragment. */
+      cfg.stencil_mask_misc.alpha_test_compare_function = MALI_FUNC_ALWAYS;
+#else
       if (zs) {
          /* ZS_EMIT needs late update and kill. */
          cfg.properties.zs_update_operation = MALI_PIXEL_KILL_FORCE_LATE;
@@ -819,8 +904,17 @@ v7_meta_rsd(struct mali_cmd_buffer *cmd, const struct mali_shader *fs,
          cfg.properties.pixel_kill_operation = MALI_PIXEL_KILL_FORCE_EARLY;
       }
       cfg.properties.allow_forward_pixel_to_kill = frame_shader && !zs;
+#endif
    }
+#if PAN_ARCH == 5
+   if (last_blend_pc) {
+      /* Words 14-15 hold the last blend shader, as for an application draw. */
+      ((uint32_t *)m.cpu)[14] = (uint32_t)last_blend_pc;
+      ((uint32_t *)m.cpu)[15] = (uint32_t)(last_blend_pc >> 32);
+   }
+#else
    v7_meta_blends(r, key, (uint8_t *)m.cpu + pan_size(RENDERER_STATE));
+#endif
    return m.gpu;
 }
 
@@ -880,7 +974,7 @@ MALI_PER_ARCH(meta_fs_dcd)(struct mali_cmd_buffer *cmd, const struct mali_shader
    struct mali_ptr samp = mali_cmd_alloc(cmd, pan_size(SAMPLER), 64);
    struct mali_ptr tex = {0};
    if (texture_count)
-      tex = mali_cmd_alloc(cmd, texture_count * pan_size(TEXTURE), 64);
+      tex = mali_cmd_alloc(cmd, texture_count * MALI_TEX_TABLE_ENTRY_SIZE, 64);
    if (!rsd || !samp.cpu || (texture_count && !tex.cpu))
       return false;
    if (sampler) {
@@ -889,16 +983,20 @@ MALI_PER_ARCH(meta_fs_dcd)(struct mali_cmd_buffer *cmd, const struct mali_shader
       pan_cast_and_pack(samp.cpu, SAMPLER, cfg) {
          cfg.seamless_cube_map = false;
          cfg.normalized_coordinates = false;
+#if PAN_ARCH >= 6
          cfg.clamp_integer_array_indices = false;
+#endif
          cfg.minify_nearest = true;
          cfg.magnify_nearest = true;
       }
    }
    for (unsigned i = 0; i < texture_count; i++)
-      memcpy((uint8_t *)tex.cpu + i * pan_size(TEXTURE), textures[i], pan_size(TEXTURE));
+      memcpy((uint8_t *)tex.cpu + i * MALI_TEX_TABLE_ENTRY_SIZE, textures[i], MALI_TEX_TABLE_ENTRY_SIZE);
 
    uint64_t position = 0, viewport = 0;
-   if (frame_shader) {
+   /* Midgard has no frame shaders: the caller draws a quad with this DCD
+    * (mali_v5_fb_preload), which brings its own position and viewport. */
+   if (frame_shader && PAN_ARCH >= 6) {
       const uint32_t minx = ROUND_DOWN_TO(r->minx, 32), miny = ROUND_DOWN_TO(r->miny, 32);
       const uint32_t maxx = MIN2(ALIGN_POT(r->maxx + 1, 32), r->desc.width) - 1;
       const uint32_t maxy = MIN2(ALIGN_POT(r->maxy + 1, 32), r->desc.height) - 1;
@@ -922,9 +1020,38 @@ MALI_PER_ARCH(meta_fs_dcd)(struct mali_cmd_buffer *cmd, const struct mali_shader
       const uint64_t fau = MALI_PER_ARCH(cmd_gfx_fau)(cmd, fs, &sv, &lp, sizeof(lp));
       if (fs->fau.total_count && !fau)
          return false;
+#if PAN_ARCH == 5
+      struct mali_ptr ubo = {0};
+      if (fs->fau.total_count) {
+         ubo = mali_cmd_alloc(cmd, pan_size(UNIFORM_BUFFER), 64);
+         if (!ubo.cpu)
+            return false;
+         pan_cast_and_pack(ubo.cpu, UNIFORM_BUFFER, cfg) {
+            cfg.entries = DIV_ROUND_UP(fs->fau.total_count * 8, 16);
+            cfg.pointer = fau & BITFIELD64_MASK(56);
+         }
+      }
+      /* The fragment coordinate: a real varying, the quad's own corners
+       * (mali_v7_cmd_meta_quads adds the buffer), as panfrost's preload. */
+      const unsigned vcount = fs->info.varyings.formats.count;
+      struct mali_ptr vattrs = {0};
+      if (vcount) {
+         vattrs = mali_cmd_alloc(cmd, vcount * pan_size(ATTRIBUTE), pan_alignment(ATTRIBUTE));
+         if (!vattrs.cpu)
+            return false;
+         for (unsigned v = 0; v < vcount; v++) {
+            pan_cast_and_pack((uint8_t *)vattrs.cpu + v * pan_size(ATTRIBUTE), ATTRIBUTE, cfg) {
+               cfg.buffer_index = 0;
+               cfg.offset_enable = true;
+               cfg.format = (MALI_RGBA32F << 12) | pan_get_default_swizzle(4);
+            }
+         }
+      }
+#else
       /* The RSD's preload.uniform_count is the shader's FAU word count;
        * the block built here has as many words. */
       assert((fau >> 56) == DIV_ROUND_UP(fs->info.fau.count, 2));
+#endif
 
       struct mali_draw_packed dcd;
       pan_pack(&dcd, DRAW, cfg) {
@@ -936,7 +1063,12 @@ MALI_PER_ARCH(meta_fs_dcd)(struct mali_cmd_buffer *cmd, const struct mali_shader
          cfg.position = position;
          cfg.viewport = viewport;
          cfg.occlusion_query = MALI_OCCLUSION_MODE_DISABLED;
+#if PAN_ARCH == 5
+         cfg.uniform_buffers = ubo.gpu;
+         cfg.varyings = vattrs.gpu;
+#else
          cfg.clean_fragment_write = frame_shader;
+#endif
       }
       memcpy((uint8_t *)out + (uint64_t)l * MALI_FRAME_SHADER_DCDS * pan_size(DRAW), &dcd,
              sizeof(dcd));
@@ -961,7 +1093,9 @@ MALI_PER_ARCH(meta_fs_dcd)(struct mali_cmd_buffer *cmd, const struct mali_shader
       pan_cast_and_pack(drv.cpu, SAMPLER, cfg) {
          cfg.seamless_cube_map = false;
          cfg.normalized_coordinates = false;
+#if PAN_ARCH >= 6
          cfg.clamp_integer_array_indices = false;
+#endif
          cfg.minify_nearest = true;
          cfg.magnify_nearest = true;
       }
@@ -1142,6 +1276,29 @@ surface_offset(nir_builder *b, nir_def *layer_stride, nir_def *row_stride, nir_d
    return nir_iadd(b, off, nir_imul(b, nir_u2u64(b, z), layer_stride));
 }
 
+#if PAN_ARCH == 5
+/* Midgard: sub-word global accesses read back wrong, so these go through the
+ * 32-bit word; a store is atomic because neighbouring invocations write the
+ * other bytes of the word. */
+static nir_def *
+v5_load_small(nir_builder *b, nir_def *addr, unsigned elem)
+{
+   nir_def *sh = nir_ishl_imm(b, nir_iand_imm(b, nir_u2u32(b, addr), 3), 3);
+   nir_def *word = nir_load_global(b, 1, 32, nir_iand_imm(b, addr, ~3ull), .align_mul = 4);
+   return nir_iand_imm(b, nir_ushr(b, word, sh), BITFIELD_MASK(elem * 8));
+}
+
+static void
+v5_store_small(nir_builder *b, nir_def *addr, nir_def *value, unsigned elem)
+{
+   nir_def *sh = nir_ishl_imm(b, nir_iand_imm(b, nir_u2u32(b, addr), 3), 3);
+   nir_def *word_addr = nir_iand_imm(b, addr, ~3ull);
+   nir_def *mask = nir_ishl(b, nir_imm_int(b, BITFIELD_MASK(elem * 8)), sh);
+   nir_global_atomic(b, 32, word_addr, nir_inot(b, mask), .atomic_op = nir_atomic_op_iand);
+   nir_global_atomic(b, 32, word_addr, nir_ishl(b, value, sh), .atomic_op = nir_atomic_op_ior);
+}
+#endif
+
 /* A surface offset (32 or 64 bits) added to a 64-bit address. */
 static nir_def *
 offset_addr(nir_builder *b, nir_def *base, nir_def *off)
@@ -1226,8 +1383,18 @@ build_copy(nir_builder *b, const struct mali_meta_copy_key *key, nir_def *gx, ni
             b, copy_push(b, 64, COPY_PUSH(src)), copy_push(b, 64, COPY_PUSH(src_layer_stride)),
             copy_push(b, 32, COPY_PUSH(src_row_stride)), sx, sy, gz,
             copy_push(b, 32, COPY_PUSH(src_tile_shift)), elem, key->wide);
+#if PAN_ARCH == 5
+         if (elem < 4)
+            v = v5_load_small(b, sa, elem);
+         else
+#endif
          v = nir_load_global(b, comps, bits, sa, .align_mul = MIN2(elem, 16));
       }
+#if PAN_ARCH == 5
+      if (elem < 4)
+         v5_store_small(b, copy_dst_addr(b, gx, gy, gz, elem, key->wide, false), v, elem);
+      else
+#endif
       nir_store_global(b, v, copy_dst_addr(b, gx, gy, gz, elem, key->wide, false),
                        .write_mask = BITFIELD_MASK(comps), .align_mul = MIN2(elem, 16));
    }
@@ -1353,9 +1520,13 @@ build_copy_quad(nir_builder *b, const struct mali_meta_copy_key *key, nir_def *g
             key->wide
                ? nir_iadd(b, row0, nir_iadd_imm(b, nir_imul_imm(b, src_row64, ly), lx * elem))
                : nir_iadd_imm(b, rows[ly], lx * elem);
+#if PAN_ARCH == 5
+         nir_def *v = elem < 4 ? v5_load_small(b, a, elem) : nir_load_global(b, 1, 32, a, .align_mul = 4);
+#else
          nir_def *v = nir_load_global(b, 1, elem * 8, a, .align_mul = elem);
          if (elem < 4)
             v = nir_u2u32(b, v);
+#endif
          const unsigned wi = k / per_word, sh = (k % per_word) * elem * 8;
          if (sh)
             v = nir_ishl_imm(b, v, sh);

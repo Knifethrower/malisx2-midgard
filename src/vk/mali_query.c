@@ -48,7 +48,7 @@ query_pool_alloc(struct mali_device *dev, struct mali_query_pool *pool, VkQueryT
    /* One buffer, a query's counters then its availability word in a slot
     * of a multiple of 16 bytes: 16 for one counter. */
    uint32_t counters = 1;
-#if PAN_ARCH == 7
+#if PAN_ARCH == 7 || PAN_ARCH == 5
    /* Bifrost's fragment hardware counts into one 64-bit entry per shader
     * core ID, up to the highest core present (mali_query.h). Mesa's
     * pan_query_core_id_range. */

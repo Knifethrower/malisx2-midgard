@@ -216,7 +216,9 @@ MALI_PER_ARCH(pack_opaque_blend)(enum pipe_format format, unsigned rt, uint32_t 
    pan_cast_and_pack(out, BLEND, cfg) {
       cfg.round_to_fb_precision = true;
       cfg.srgb = util_format_is_srgb(format);
+#if PAN_ARCH >= 6
       cfg.internal.mode = MALI_BLEND_MODE_OPAQUE;
+#endif
       cfg.equation.rgb.a = MALI_BLEND_OPERAND_A_SRC;
       cfg.equation.rgb.b = MALI_BLEND_OPERAND_B_SRC;
       cfg.equation.rgb.c = MALI_BLEND_OPERAND_C_ZERO;
@@ -224,12 +226,18 @@ MALI_PER_ARCH(pack_opaque_blend)(enum pipe_format format, unsigned rt, uint32_t 
       cfg.equation.alpha.b = MALI_BLEND_OPERAND_B_SRC;
       cfg.equation.alpha.c = MALI_BLEND_OPERAND_C_ZERO;
       cfg.equation.color_mask = 0xf;
+#if PAN_ARCH >= 6
       cfg.internal.fixed_function.num_comps = 4;
       cfg.internal.fixed_function.conversion.memory_format =
          GENX(pan_dithered_format_from_pipe_format)(format, false);
       cfg.internal.fixed_function.rt = rt;
+#endif
    }
 }
+
+#if PAN_ARCH == 5
+#define clean_tile_write_enable clean_pixel_write_enable
+#endif
 
 /* ---------------------------------------------------------------------- */
 /* Begin                                                                   */
@@ -257,7 +265,13 @@ static ALWAYS_INLINE void
 select_tile_size(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
 {
    uint32_t rt_budget, z_budget;
-   if (PAN_ARCH == 7) {
+   if (PAN_ARCH == 5) {
+      /* Midgard: Mesa's model table (8 KiB of colour on the T860), half of it
+       * so the GPU can pipeline tiles. Past the buffer, writes are lost. */
+      const struct pan_model *model = mali_device_physical(cmd->dev)->model;
+      rt_budget = model->tilebuffer.color_size / 2;
+      z_budget = model->tilebuffer.z_size / 2;
+   } else if (PAN_ARCH == 7) {
       /* The part's tile buffers (mali_physical_device.c: 16 and 8 KiB on
        * the G52 and G76, 8 and 8 KiB on the G52 r1, G51 and G31). Half of
        * each, as pan_query_optimal_tib_size does on v7. */
@@ -591,7 +605,11 @@ static enum mali_block_format
 target_block_format(const struct mali_fb_target *t)
 {
    if (mali_image_is_afbc(t->image))
+#if PAN_ARCH >= 6
       return MALI_BLOCK_FORMAT_AFBC_TILED;
+#else
+      return MALI_BLOCK_FORMAT_AFBC;
+#endif
    return t->image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR ?
              MALI_BLOCK_FORMAT_LINEAR : MALI_BLOCK_FORMAT_TILED_U_INTERLEAVED;
 }
@@ -696,6 +714,15 @@ zs_preload_early(const struct mali_render_state *r)
  * that covers a few tiles, and a scene with a few dozen draws of a few
  * thousand vertices that does too; the scissor boxes alone cannot tell those
  * from a scene, the amount of geometry tells them apart better. */
+#if PAN_ARCH == 5
+/* Midgard has no frame shaders; the choices below only say which quads to draw. */
+enum mali_pre_post_frame_shader_mode {
+   MALI_PRE_POST_FRAME_SHADER_MODE_NEVER,
+   MALI_PRE_POST_FRAME_SHADER_MODE_ALWAYS,
+   MALI_PRE_POST_FRAME_SHADER_MODE_INTERSECT,
+   MALI_PRE_POST_FRAME_SHADER_MODE_EARLY_ZS_ALWAYS,
+};
+#endif
 static bool
 build_frame_shaders(struct mali_cmd_buffer *cmd, struct mali_render_state *r,
                     uint64_t *dcds, enum mali_pre_post_frame_shader_mode modes[3])
@@ -857,6 +884,51 @@ build_frame_shaders(struct mali_cmd_buffer *cmd, struct mali_render_state *r,
    return true;
 }
 
+#if PAN_ARCH == 5
+bool
+mali_v5_fb_needs_preload(const struct mali_render_state *r)
+{
+   if (r->desc.blit || (r->desc.z.image && r->desc.z.preload) ||
+       (r->desc.s.image && r->desc.s.preload))
+      return true;
+   for (unsigned i = 0; i < r->desc.rt_count; i++) {
+      if (r->desc.rt[i].image && r->desc.rt[i].preload)
+         return true;
+   }
+   return false;
+}
+
+/* Loaded attachments and blits on Midgard: full-area quads at the head of the
+ * pass's tiler work, as panfrost's preload. */
+bool
+mali_v5_fb_preload(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
+{
+   uint64_t dcds = 0;
+   enum mali_pre_post_frame_shader_mode modes[3] = {0};
+   if (!mali_v5_fb_needs_preload(r))
+      return true;
+   if (!build_frame_shaders(cmd, r, &dcds, modes))
+      return false;
+   if (!dcds)
+      return true;
+   const VkRect2D rect = {
+      .offset = {(int32_t)r->minx, (int32_t)r->miny},
+      .extent = {r->maxx - r->minx + 1, r->maxy - r->miny + 1},
+   };
+   /* A Draw triple per layer (meta_fs_dcd); the layer picks the texture. */
+   const uint32_t layers = MAX2(r->desc.layer_count, 1);
+   for (uint32_t l = 0; l < layers; l++) {
+      for (unsigned slot = 0; slot < 3; slot++) {
+         if (modes[slot]) {
+            const uint64_t dcd = dcds + ((uint64_t)l * MALI_FRAME_SHADER_DCDS + slot) * pan_size(DRAW);
+            mali_v7_cmd_meta_quads(cmd, (const void *)(uintptr_t)dcd, &rect, l, 1, false);
+         }
+      }
+   }
+   return !vk_command_buffer_has_error(&cmd->vk);
+}
+#endif
+
 static void
 pack_zs_ext(const struct mali_render_state *r, unsigned layer, uint64_t crc_clear, void *out)
 {
@@ -876,8 +948,10 @@ pack_zs_ext(const struct mali_render_state *r, unsigned layer, uint64_t crc_clea
       pan_pack(&part, ZS_CRC_EXTENSION, cfg) {
          cfg.crc.base = img->crc_header + MALI_CRC_HEADER_SIZE;
          cfg.crc.row_stride = c->row_stride;
+#if PAN_ARCH >= 6
          cfg.crc.render_target = r->crc_rt;
          cfg.crc.clear_color = crc_clear;
+#endif
       }
       pan_merge(&desc, &part, ZS_CRC_EXTENSION);
    }
@@ -888,6 +962,7 @@ pack_zs_ext(const struct mali_render_state *r, unsigned layer, uint64_t crc_clea
     * base (mali_image.c v7_can_use_afbc). */
    assert(!target_is_afbc(st) && !(target_is_afbc(zt) && st->image && st->store));
 #endif
+#if PAN_ARCH >= 6
    if (zt->image && zt->store && target_is_afbc(zt)) {
       uint64_t header;
       uint32_t body, row;
@@ -910,7 +985,9 @@ pack_zs_ext(const struct mali_render_state *r, unsigned layer, uint64_t crc_clea
 #endif
       }
       pan_merge(&desc, &part, ZS_CRC_EXTENSION);
-   } else if (zt->image && zt->store) {
+   } else
+#endif
+   if (zt->image && zt->store) {
       uint64_t base, surf;
       uint32_t row;
       target_mem(zt, layer, &base, &row, &surf);
@@ -972,6 +1049,7 @@ pack_zs_ext(const struct mali_render_state *r, unsigned layer, uint64_t crc_clea
  * compression mode word (the writeback format is the compression format)
  * and no RAW32 stand-in for RAW24.
  */
+#if PAN_ARCH >= 6
 static void
 pack_rt_afbc(const struct mali_render_state *r, const struct mali_fb_target *t, unsigned i,
              unsigned layer, const uint32_t clear[4], void *out)
@@ -987,7 +1065,9 @@ pack_rt_afbc(const struct mali_render_state *r, const struct mali_fb_target *t, 
 
    pan_cast_and_pack(out, AFBC_RGB_RENDER_TARGET, cfg) {
       cfg.internal_buffer_offset = r->rt_offset[i];
-      cfg.dithering_enable = true;
+      /* Midgard dithers 16-bit UNORM targets by a step, which Vulkan has
+       * no dithering for (VK_EXT_legacy_dithering aside). */
+      cfg.dithering_enable = PAN_ARCH != 5;
       cfg.clean_tile_write_enable = clean_tile_write(t);
       cfg.clear.color_0 = clear[0];
       cfg.clear.color_1 = clear[1];
@@ -1018,6 +1098,7 @@ pack_rt_afbc(const struct mali_render_state *r, const struct mali_fb_target *t, 
 #endif
    }
 }
+#endif
 
 static void
 pack_rt(const struct mali_render_state *r, unsigned i, unsigned layer, void *out)
@@ -1040,10 +1121,12 @@ pack_rt(const struct mali_render_state *r, unsigned i, unsigned layer, void *out
    if (t->load == MALI_ATT_LOAD_CLEAR)
       pack_clear_color(t->format, &r->desc.clear_color[i], clear);
 
+#if PAN_ARCH >= 6
    if (target_is_afbc(t)) {
       pack_rt_afbc(r, t, i, layer, clear, out);
       return;
    }
+#endif
 
    uint64_t base, surf;
    uint32_t row;
@@ -1051,7 +1134,9 @@ pack_rt(const struct mali_render_state *r, unsigned i, unsigned layer, void *out
 
    pan_cast_and_pack(out, RGB_RENDER_TARGET, cfg) {
       cfg.internal_buffer_offset = r->rt_offset[i];
-      cfg.dithering_enable = true;
+      /* Midgard dithers 16-bit UNORM targets by a step, which Vulkan has
+       * no dithering for (VK_EXT_legacy_dithering aside). */
+      cfg.dithering_enable = PAN_ARCH != 5;
       cfg.clean_tile_write_enable = clean_tile_write(t);
       cfg.clear.color_0 = clear[0];
       cfg.clear.color_1 = clear[1];
@@ -1084,6 +1169,7 @@ two_zs_tiles_fit(const struct mali_cmd_buffer *cmd, const struct mali_render_sta
 }
 #endif
 
+#if PAN_ARCH >= 6
 static enum mali_pre_post_frame_shader_mode
 fix_frame_mode(enum mali_pre_post_frame_shader_mode mode, bool clean_tile)
 {
@@ -1241,6 +1327,97 @@ MALI_PER_ARCH(fb_build)(struct mali_cmd_buffer *cmd, struct mali_render_state *r
    *size_out = size;
    return p.gpu | tag.opaque[0];
 }
+#else
+uint64_t
+MALI_PER_ARCH(fb_build)(struct mali_cmd_buffer *cmd, struct mali_render_state *r,
+                        uint32_t *size_out)
+{
+   const struct mali_fb_target *zt = &r->desc.z, *st = &r->desc.s;
+   const bool has_zs = zt->image || st->image;
+   const uint32_t layers = MAX2(r->desc.layer_count, 1);
+   r->crc_rt = -1;
+
+   const struct mali_jm_device *jd = cmd->dev->jm;
+   /* A layer with no draws still names a polygon list, zeroed by hand
+    * (panfrost's batch_get_polygon_list). */
+   struct mali_ptr empty = mali_cmd_alloc(cmd, MALI_MIDGARD_TILER_MINIMUM_HEADER_SIZE + 64, 4096);
+   if (!empty.cpu)
+      return 0;
+   memset(empty.cpu, 0, MALI_MIDGARD_TILER_MINIMUM_HEADER_SIZE + 64);
+
+   /* The layers' lists are built at once, so each gets a slice of the heap. */
+   const uint64_t heap_slice = ROUND_DOWN_TO(MALI_V5_TILER_HEAP_SIZE / layers, 4096);
+
+   for (uint32_t l = 0; l < layers; l++) {
+   const bool has_draws = r->tiler && BITSET_TEST(r->v5_layers_used, l);
+   const uint64_t list = has_draws ? r->tiler + (uint64_t)l * r->v5_list_stride : empty.gpu;
+   uint8_t *fbd = (uint8_t *)r->tsd_cpu + (uint64_t)l * MALI_V5_FBD_STRIDE;
+   pan_section_pack(fbd, FRAMEBUFFER, PARAMETERS, cfg) {
+      cfg.width = r->desc.width;
+      cfg.height = r->desc.height;
+      cfg.bound_min_x = r->minx;
+      cfg.bound_min_y = r->miny;
+      cfg.bound_max_x = r->maxx;
+      cfg.bound_max_y = r->maxy;
+      cfg.sample_count = r->samples;
+      cfg.sample_pattern = MALI_SAMPLE_PATTERN(r->samples);
+      cfg.tie_break_rule = MALI_TIE_BREAK_RULE_MINUS_180_IN_0_OUT;
+      cfg.effective_tile_size = r->tile_size;
+      cfg.render_target_count = r->rt_count;
+      cfg.color_buffer_allocation = r->cbuf_alloc;
+      if (st->image) {
+         cfg.s_clear = st->load == MALI_ATT_LOAD_CLEAR ? r->desc.clear_stencil : 0;
+         cfg.s_write_enable = st->store;
+      }
+      if (zt->image) {
+         cfg.z_internal_format = z_internal_format(zt->format);
+         cfg.z_clear = zt->load == MALI_ATT_LOAD_CLEAR ? r->desc.clear_depth : 0;
+         cfg.z_write_enable = zt->store;
+      } else {
+         cfg.z_internal_format = MALI_Z_INTERNAL_FORMAT_D24;
+      }
+      cfg.has_zs_crc_extension = has_zs;
+   }
+   pan_section_pack(fbd, FRAMEBUFFER, TILER, cfg) {
+      unsigned header;
+      if (has_draws) {
+         cfg.hierarchy_mask = pan_choose_hierarchy_mask(r->desc.width, r->desc.height,
+                                                        MALI_V5_TILER_VERTEX_COUNT, true);
+         header = pan_tiler_header_size(r->desc.width, r->desc.height, cfg.hierarchy_mask, true);
+         cfg.polygon_list_size =
+            pan_tiler_full_size(r->desc.width, r->desc.height, cfg.hierarchy_mask, true);
+         cfg.heap_start = jd->heap.bo[0].gpu_va + l * heap_slice;
+         cfg.heap_end = cfg.heap_start + heap_slice;
+      } else {
+         cfg.hierarchy_mask = MALI_MIDGARD_TILER_DISABLED;
+         header = MALI_MIDGARD_TILER_MINIMUM_HEADER_SIZE;
+         cfg.polygon_list_size = header;
+         cfg.heap_start = list;
+         cfg.heap_end = list;
+      }
+      cfg.polygon_list = list;
+      cfg.polygon_list_body = list + header;
+   }
+   pan_section_pack(fbd, FRAMEBUFFER, TILER_WEIGHTS, cfg);
+
+   uint8_t *next = fbd + pan_size(FRAMEBUFFER);
+   if (has_zs) {
+      pack_zs_ext(r, l, 0, next);
+      next += pan_size(ZS_CRC_EXTENSION);
+   }
+   for (unsigned i = 0; i < r->rt_count; i++)
+      pack_rt(r, i, l, next + i * pan_size(RENDER_TARGET));
+   }
+
+   struct mali_framebuffer_pointer_packed tag;
+   pan_pack(&tag, FRAMEBUFFER_POINTER, cfg) {
+      cfg.zs_crc_extension_present = has_zs;
+      cfg.render_target_count = r->rt_count;
+   }
+   *size_out = MALI_V5_FBD_STRIDE;
+   return (r->tsd & ~0x3full) | tag.opaque[0];
+}
+#endif /* PAN_ARCH >= 6 */
 
 void
 MALI_PER_ARCH(fb_fill_tsd)(struct mali_cmd_buffer *cmd, struct mali_render_state *r)
@@ -1261,6 +1438,12 @@ MALI_PER_ARCH(fb_fill_tsd)(struct mali_cmd_buffer *cmd, struct mali_render_state
       }
       cfg.wls_instances = MALI_LOCAL_STORAGE_NO_WORKGROUP_MEM;
    }
+#if PAN_ARCH == 5
+   /* The head of every layer's framebuffer descriptor. */
+   for (uint32_t l = 1; l < MAX2(r->desc.layer_count, 1); l++)
+      memcpy((uint8_t *)r->tsd_cpu + (uint64_t)l * MALI_V5_FBD_STRIDE, r->tsd_cpu,
+             pan_size(LOCAL_STORAGE));
+#endif
 }
 
 /* ---------------------------------------------------------------------- */

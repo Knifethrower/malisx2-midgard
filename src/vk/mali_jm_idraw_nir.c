@@ -72,11 +72,38 @@ load32(nir_builder *b, nir_def *addr, int64_t off)
    return nir_load_global(b, 1, 32, nir_iadd_imm(b, addr, off), .align_mul = 4);
 }
 
+#if PAN_ARCH < 9
+/* A 64-bit store. Midgard writes the low word to both halves of one, so it
+ * gets two 32-bit stores. */
+static void
+store64(nir_builder *b, nir_def *v, nir_def *addr, int64_t off)
+{
+#if PAN_ARCH == 5
+   store32(b, nir_unpack_64_2x32_split_x(b, v), addr, off);
+   store32(b, nir_unpack_64_2x32_split_y(b, v), addr, off + 4);
+#else
+   nir_store_global(b, v, nir_iadd_imm(b, addr, off), .write_mask = 1, .align_mul = 8);
+#endif
+}
+#endif
+
+/* Whether a 64-bit address is set. Midgard compares the halves. */
+static nir_def *
+addr_set(nir_builder *b, nir_def *addr)
+{
+#if PAN_ARCH == 5
+   return nir_ine_imm(b, nir_ior(b, nir_unpack_64_2x32_split_x(b, addr),
+                                 nir_unpack_64_2x32_split_y(b, addr)), 0);
+#else
+   return nir_ine_imm(b, addr, 0);
+#endif
+}
+
 /* Store v (32 bits) at addr + off when addr is not 0. */
 static void
 store32_if(nir_builder *b, nir_def *v, nir_def *addr)
 {
-   nir_push_if(b, nir_ine_imm(b, addr, 0));
+   nir_push_if(b, addr_set(b, addr));
    store32(b, v, addr, 0);
    nir_pop_if(b, NULL);
 }
@@ -107,7 +134,7 @@ load_params(nir_builder *b, nir_def *rec, nir_def *indexed)
    /* The draw count, for the indirect count forms. */
    nir_def *count_addr = REC64(b, rec, count);
    nir_def *max = REC32(b, rec, max_draws);
-   nir_push_if(b, nir_ine_imm(b, count_addr, 0));
+   nir_push_if(b, addr_set(b, count_addr));
    nir_def *n_buf = nir_umin(b, load32(b, count_addr, 0), max);
    nir_pop_if(b, NULL);
    nir_def *n = nir_if_phi(b, n_buf, max);
@@ -255,13 +282,61 @@ store_byte(nir_builder *b, nir_def *v, nir_def *addr, int64_t off, unsigned shif
 #define J_INVOCATION 32
 #define VJ_DRAW 64
 #define TJ_PRIM 40
+#if PAN_ARCH == 5
+/* Midgard's Tiler job (v5.xml) has no Tiler pointer or padding: Draw at
+ * 64, Primitive Size at 184. The words in them are laid out as on v7. */
+#define TJ_PSIZE 184
+#define TJ_DRAW 64
+#else
 #define TJ_PSIZE 64
 #define TJ_DRAW 128
+#endif
 /* Invocation word 1: Workgroups Z shift in bits 22-27. */
 #define INV1_WGZ_SHIFT 22
 /* The most vertex-instances (bits of the Invocation's packed counts) an
  * indirect draw shades. */
 #define MAX_COUNT_BITS 26
+
+#if PAN_ARCH == 5
+/* Midgard's gl_VertexID and gl_InstanceID Attribute Buffers (rec->v5_special
+ * in the draw's table; Mesa's pan_vertex_id and pan_instance_id) for an
+ * instanced draw of padded count `padded`: the draw was recorded for one
+ * instance. Words 1 and 2; the type and offset stay. */
+static void
+patch_v5_ids(nir_builder *b, nir_def *rec, nir_def *padded)
+{
+   nir_def *desc = nir_iadd(b, REC64(b, rec, attrib_bufs),
+                            nir_u2u64(b, nir_imul_imm(b, REC32(b, rec, v5_special),
+                                                      pan_size(ATTRIBUTE_BUFFER))));
+   /* Vertex ID: divisor R = ctz(padded), P = padded >> (R + 1). */
+   nir_def *r = nir_find_lsb(b, padded);
+   nir_def *p = nir_ushr(b, padded, nir_iadd_imm(b, r, 1));
+   store32(b, nir_ishl_imm(b, nir_ior(b, r, nir_ishl_imm(b, p, 5)), 24), desc, 4);
+
+   /* Instance ID: a power of two divides by shifting (R = ctz - 1), any
+    * other padded count by the NPOT numerator; 1 by a huge divisor. */
+   nir_def *inst = nir_iadd_imm(b, desc, pan_size(ATTRIBUTE_BUFFER));
+   nir_def *one = nir_ule_imm(b, padded, 1);
+   nir_def *pot = nir_ieq_imm(b, nir_iand(b, padded, nir_iadd_imm(b, padded, -1)), 0);
+   nir_def *dn = nir_bcsel(b, nir_uge_imm(b, padded, 3), padded, nir_imm_int(b, 3));
+   nir_def *nr = nir_ufind_msb(b, dn);
+   nir_def *t = nir_ishl(b, nir_imm_int64(b, 1), nir_iadd_imm(b, nr, 32));
+   nir_def *d64 = nir_u2u64(b, dn);
+   nir_def *half = nir_u2u64(b, nir_ushr_imm(b, dn, 1));
+   nir_def *f0 = nir_iadd(b, t, half);
+   nir_def *fi = nir_udiv(b, f0, d64);
+   nir_def *ff = nir_isub(b, f0, nir_imul(b, fi, d64));
+   nir_def *numerator = nir_u2u32(b, nir_iadd_imm(b, fi, -(int64_t)(1ull << 31)));
+   nir_def *e = nir_b2i32(b, nir_ult(b, half, ff));
+   nir_def *ir = nir_bcsel(b, one, nir_imm_int(b, 0x1f),
+                 nir_bcsel(b, pot, nir_iadd_imm(b, r, -1), nr));
+   nir_def *ie = nir_bcsel(b, one, nir_imm_int(b, 1), nir_bcsel(b, pot, nir_imm_int(b, 0), e));
+   nir_def *ip = nir_bcsel(b, one, nir_imm_int(b, (1u << 31) - 1),
+                 nir_bcsel(b, pot, nir_imm_int(b, 0), numerator));
+   store32(b, nir_ishl_imm(b, nir_ior(b, ir, nir_ishl_imm(b, ie, 5)), 24), inst, 4);
+   store32(b, ip, inst, 8);
+}
+#endif
 
 /*
  * Bytes off the arena: header->used grows by `size` when it stays within
@@ -331,9 +406,9 @@ MALI_PER_ARCH(build_indirect_draw_nir)(struct mali_device *dev)
 
    /* The varying buffers' sizes, each a multiple of 64 bytes, and where
     * each starts in the draw's share of the arena. */
-   nir_def *size[MALI_V7_VARY_BUF_COUNT], *start[MALI_V7_VARY_BUF_COUNT];
+   nir_def *size[MALI_IDRAW_VARY_BUFS], *start[MALI_IDRAW_VARY_BUFS];
    nir_def *total = nir_imm_int(&b, 0);
-   for (unsigned i = 0; i < MALI_V7_VARY_BUF_COUNT; i++) {
+   for (unsigned i = 0; i < MALI_IDRAW_VARY_BUFS; i++) {
       nir_def *stride = REC32_AT(&b, rec, vary_stride, i);
       fits = nir_iand(&b, fits, nir_uge(&b, REC32_AT(&b, rec, vary_max, i), verts));
       size[i] = nir_imul(&b, verts, stride);
@@ -359,7 +434,7 @@ MALI_PER_ARCH(build_indirect_draw_nir)(struct mali_device *dev)
 
    nir_def *vjob = REC64(&b, rec, job);
    nir_def *tjob = REC64(&b, rec, tiler_job);
-   nir_def *tiling = nir_ine_imm(&b, tjob, 0);
+   nir_def *tiling = addr_set(&b, tjob);
    set_job_type(&b, vjob, ok, MALI_JOB_TYPE_VERTEX);
    nir_push_if(&b, tiling);
    set_job_type(&b, tjob, ok, MALI_JOB_TYPE_TILER);
@@ -368,9 +443,9 @@ MALI_PER_ARCH(build_indirect_draw_nir)(struct mali_device *dev)
    nir_push_if(&b, ok);
    {
       nir_def *data = nir_iadd_imm(&b, arena, MALI_IDRAW_ARENA_HDR);
-      nir_def *addr[MALI_V7_VARY_BUF_COUNT];
+      nir_def *addr[MALI_IDRAW_VARY_BUFS];
       nir_def *vary_bufs = REC64(&b, rec, vary_bufs);
-      for (unsigned i = 0; i < MALI_V7_VARY_BUF_COUNT; i++) {
+      for (unsigned i = 0; i < MALI_IDRAW_VARY_BUFS; i++) {
          addr[i] = nir_iadd(&b, data, nir_u2u64(&b, nir_iadd(&b, at, start[i])));
          /* Attribute Buffer: Type in bits 0-5 and the pointer above them in
           * the first 64 bits, Size in word 3. A buffer of stride 0 keeps
@@ -379,8 +454,7 @@ MALI_PER_ARCH(build_indirect_draw_nir)(struct mali_device *dev)
          {
             nir_def *d = nir_iadd_imm(&b, vary_bufs, i * pan_size(ATTRIBUTE_BUFFER));
             nir_def *w01 = nir_load_global(&b, 1, 64, d, .align_mul = 8);
-            nir_store_global(&b, nir_ior(&b, nir_iand_imm(&b, w01, 63), addr[i]), d,
-                             .write_mask = 1, .align_mul = 8);
+            store64(&b, nir_ior(&b, nir_iand_imm(&b, w01, 63), addr[i]), d, 0);
             store32(&b, size[i], d, 12);
          }
          nir_pop_if(&b, NULL);
@@ -419,22 +493,18 @@ MALI_PER_ARCH(build_indirect_draw_nir)(struct mali_device *dev)
                       nir_ior(&b, nir_ishl_imm(&b, isz, 16), nir_ishl_imm(&b, ips, 24)));
          store32(&b, w0, tjob, TJ_DRAW);
          store32(&b, raw, tjob, TJ_DRAW + 4);
-         nir_store_global(&b, addr[MALI_V7_VARY_BUF_POSITION], nir_iadd_imm(&b, tjob, TJ_DRAW + 16),
-                          .write_mask = 1, .align_mul = 8);
+         store64(&b, addr[MALI_V7_VARY_BUF_POSITION], tjob, TJ_DRAW + 16);
          /* The Primitive: base vertex offset (indexed), index count. */
          store32(&b, base, tjob, TJ_PRIM + 4);
          store32(&b, nir_iadd_imm(&b, p.count, -1), tjob, TJ_PRIM + 12);
          nir_push_if(&b, indexed);
          {
             nir_def *off = nir_ishl(&b, nir_u2u64(&b, p.first), REC32(&b, rec, index_shift));
-            nir_store_global(&b, nir_iadd(&b, REC64(&b, rec, indices), off),
-                             nir_iadd_imm(&b, tjob, TJ_PRIM + 16), .write_mask = 1,
-                             .align_mul = 8);
+            store64(&b, nir_iadd(&b, REC64(&b, rec, indices), off), tjob, TJ_PRIM + 16);
          }
          nir_pop_if(&b, NULL);
          nir_push_if(&b, nir_ine_imm(&b, REC32(&b, rec, writes_psiz), 0));
-         nir_store_global(&b, addr[MALI_V7_VARY_BUF_PSIZ], nir_iadd_imm(&b, tjob, TJ_PSIZE),
-                          .write_mask = 1, .align_mul = 8);
+         store64(&b, addr[MALI_V7_VARY_BUF_PSIZ], tjob, TJ_PSIZE);
          nir_pop_if(&b, NULL);
       }
       nir_pop_if(&b, NULL);
@@ -459,6 +529,11 @@ MALI_PER_ARCH(build_indirect_draw_nir)(struct mali_device *dev)
       nir_pop_if(&b, NULL);
       /* Attribute descriptors are 8 bytes, the offset in word 1. */
       patch_inst_attribs(&b, rec, p.first_instance, raw, pan_size(ATTRIBUTE), 4);
+#if PAN_ARCH == 5
+      nir_push_if(&b, instanced);
+      patch_v5_ids(&b, rec, nir_ishl(&b, nir_imm_int(&b, 1), lp));
+      nir_pop_if(&b, NULL);
+#endif
 
       store32_if(&b, p.vertex_offset, REC64(&b, rec, first_vertex));
       store32_if(&b, p.first_instance, REC64(&b, rec, base_instance));

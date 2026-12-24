@@ -557,7 +557,9 @@ mali_jm_cmd_write_value(struct mali_cmd_buffer *cmd, struct mali_jm_chain *c,
    pan_section_pack(j.cpu, WRITE_VALUE_JOB, PAYLOAD, p) {
       p.address = addr;
       p.type = type;
+#if PAN_ARCH >= 6
       p.immediate_value = value;
+#endif
    }
    return true;
 }
@@ -1452,8 +1454,19 @@ cmd_create(struct vk_command_pool *pool, VkCommandBufferLevel level,
    if (!cmd)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+#if PAN_ARCH == 5
+   /* A secondary records into its vk_cmd_queue (mali_device.c). */
+   VkResult result = vk_command_buffer_init_with_params(
+      &cmd->vk, &(struct vk_command_buffer_init_params){
+                   .pool = pool,
+                   .ops = &MALI_PER_ARCH(cmd_buffer_ops),
+                   .level = level,
+                   .needs_cmd_queue = level == VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+                });
+#else
    VkResult result =
       vk_command_buffer_init(pool, &cmd->vk, &MALI_PER_ARCH(cmd_buffer_ops), level);
+#endif
    if (result != VK_SUCCESS) {
       vk_free(&pool->alloc, cmd);
       return result;

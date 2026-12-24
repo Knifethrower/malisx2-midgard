@@ -1454,6 +1454,8 @@ MALI_PER_ARCH(device_init)(struct mali_device *dev)
    mali_jm_heap_init(jd);
 #if PAN_ARCH < 9
    list_inithead(&jd->idraw_arenas);
+#endif
+#if PAN_ARCH == 7
    /* What null descriptors are written as, for a device that may write
     * them. */
    VkResult result =
@@ -1489,6 +1491,8 @@ MALI_PER_ARCH(device_finish)(struct mali_device *dev)
 #if PAN_ARCH < 9
    mali_v7_desc_finish(dev);
    mali_v7_idraw_arenas_finish(dev);
+#endif
+#if PAN_ARCH == 7
    mali_v7_null_descs_finish(dev);
 #endif
 

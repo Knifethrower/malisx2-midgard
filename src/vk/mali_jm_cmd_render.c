@@ -80,8 +80,8 @@
 #include "mali_measure.h"
 #include "mali_query.h"
 
-#if PAN_ARCH != 7 && PAN_ARCH != 9
-#error "mali_jm_cmd_render.c is the job manager back half (PAN_ARCH 7 or 9)"
+#if PAN_ARCH != 5 && PAN_ARCH != 7 && PAN_ARCH != 9
+#error "mali_jm_cmd_render.c is the job manager back half (PAN_ARCH 5, 7 or 9)"
 #endif
 
 /* What one tiled pass adds to its batch's heap estimate on top of its
@@ -107,7 +107,9 @@ MALI_PER_ARCH(cmd_render_begin)(struct mali_cmd_buffer *cmd, const struct mali_r
          mali_jm_cmd_batch_close(cmd);
    }
 
-   if (MALI_PER_ARCH(fb_begin)(cmd, desc)) {
+   /* Midgard's blit quad fetches the target outside its region: the previous
+    * region's write has to be done. */
+   if (MALI_PER_ARCH(fb_begin)(cmd, desc) || (PAN_ARCH == 5 && desc->blit)) {
       /* Preloads go through the texture unit: earlier attachment writes of
        * this batch must be done and its caches invalidated (applied to the
        * pass's first fragment job, mali_jm_cmd_frag). */
@@ -125,6 +127,7 @@ MALI_PER_ARCH(cmd_render_begin)(struct mali_cmd_buffer *cmd, const struct mali_r
 /* ---------------------------------------------------------------------- */
 /* Tiler side                                                              */
 
+#if PAN_ARCH >= 6
 /* The tiler's hierarchy levels: the blob's fixed 0xaa (levels 1, 3, 5, 7)
  * when the tiler can keep four levels active, which covers framebuffers
  * up to 2048 pixels; otherwise Mesa's spread for fewer levels
@@ -237,6 +240,49 @@ MALI_PER_ARCH(cmd_render_tiler_set_provoking_vertex)(struct mali_cmd_buffer *cmd
                         (uint8_t *)r->tiler_cpu + (uint64_t)i * pan_size(TILER_CONTEXT));
 }
 
+#else /* Midgard: the polygon list; its Tiler Context is in the FBD (mali_fb.c). */
+bool
+MALI_PER_ARCH(cmd_render_tiler)(struct mali_cmd_buffer *cmd)
+{
+   struct mali_render_state *r = &cmd->gfx.render;
+   assert(r->active);
+   if (r->tiler)
+      return true;
+   if (!mali_fb_alloc_tsd(cmd, r))
+      return false;
+   struct mali_jm_chain *c = mali_jm_cmd_vtc(cmd);
+   if (!c)
+      return false;
+   if (unlikely(r->samples_from_draw))
+      MALI_PER_ARCH(fb_draw_samples)(cmd);
+   const unsigned size = pan_tiler_get_polygon_list_size(r->desc.width, r->desc.height,
+                                                         MALI_V5_TILER_VERTEX_COUNT, true);
+   /* One list per layer, page aligned, as a buffer object of its own would be. */
+   const uint32_t layers = MAX2(r->desc.layer_count, 1);
+   const uint32_t stride = ALIGN_POT(size, 4096);
+   struct mali_ptr p = mali_cmd_alloc(cmd, (uint64_t)layers * stride, 4096);
+   if (!p.cpu)
+      return false;
+   /* The tiler expects the list's first word zeroed by the GPU, in front of
+    * the draws (pan_jc_initialize_tiler). */
+   for (uint32_t l = 0; l < layers; l++) {
+      if (!mali_jm_cmd_write_value(cmd, c, MALI_WRITE_VALUE_TYPE_ZERO,
+                                   p.gpu + (uint64_t)l * stride, 0, false))
+         return false;
+   }
+   r->tiler = p.gpu;
+   r->td_count = layers;
+   r->v5_list_stride = stride;
+   cmd->gfx.draw.dirty |= MALI_GFX_DIRTY_PASS;
+   return mali_v5_fb_preload(cmd, r);
+}
+
+void
+MALI_PER_ARCH(cmd_render_tiler_set_provoking_vertex)(struct mali_cmd_buffer *cmd)
+{
+}
+#endif
+
 /* The pass job limit (MALI_JM_PASS_MAX_JOBS, mali_jm.h): end the open
  * batch's vtc chain here and go on in a new batch that tiles through the
  * same heap slot and descriptor. The pass's tiler contexts and Local
@@ -282,7 +328,11 @@ mali_v7_cmd_meta_quads(struct mali_cmd_buffer *cmd, const void *draw, const VkRe
       return;
 
    /* Bytes 32-255 of the job: the sections, zero between them. */
+#if PAN_ARCH == 5
+   uint8_t tmpl[192] __attribute__((aligned(16)));
+#else
    uint8_t tmpl[256] __attribute__((aligned(16)));
+#endif
    STATIC_ASSERT(sizeof(tmpl) == pan_size(TILER_JOB));
    memset(tmpl, 0, sizeof(tmpl));
    /* One instance of four vertices, with the graphics quirks. */
@@ -297,7 +347,9 @@ mali_v7_cmd_meta_quads(struct mali_cmd_buffer *cmd, const void *draw, const VkRe
    pan_section_pack(tmpl, TILER_JOB, PRIMITIVE_SIZE, cfg) {
       cfg.fixed_sized = 1.0f;
    }
+#if PAN_ARCH >= 6
    pan_section_pack(tmpl, TILER_JOB, PADDING, cfg);
+#endif
 
    /* The template has position and viewport 0 and the genxml defaults
     * elsewhere (the callers pack it with pan_pack), so ORing in a Draw
@@ -306,18 +358,43 @@ mali_v7_cmd_meta_quads(struct mali_cmd_buffer *cmd, const void *draw, const VkRe
     * have no encoding for 0.) */
    struct mali_draw_packed dcd, part;
    memcpy(&dcd, draw, sizeof(dcd));
+#if PAN_ARCH == 5
+   /* The fragment coordinate varying: the corners again, one vec4 each. */
+   struct mali_ptr vb = mali_cmd_alloc(cmd, 2 * pan_size(ATTRIBUTE_BUFFER), 64);
+   if (!vb.cpu)
+      return;
+   memset(vb.cpu, 0, 2 * pan_size(ATTRIBUTE_BUFFER));
+   pan_cast_and_pack(vb.cpu, ATTRIBUTE_BUFFER, cfg) {
+      cfg.pointer = position;
+      cfg.stride = 16;
+      cfg.size = 4 * 16;
+   }
+#endif
    pan_pack(&part, DRAW, cfg) {
       cfg.position = position;
       cfg.viewport = viewport;
+#if PAN_ARCH == 5
+      cfg.varying_buffers = vb.gpu;
+#endif
    }
    pan_merge(&dcd, &part, DRAW);
    memcpy(pan_section_ptr(tmpl, TILER_JOB, DRAW), &dcd, sizeof(dcd));
 
    const uint32_t end = MIN2(base_layer + layer_count, r->td_count);
    for (uint32_t l = base_layer; l < end; l++) {
+#if PAN_ARCH >= 6
       pan_section_pack(tmpl, TILER_JOB, TILER, cfg) {
          cfg.address = mali_jm_pass_tiler(r, l);
       }
+#else
+      /* The Draw's Thread Storage (word 28): this layer's descriptor. */
+      uint32_t *dw = (uint32_t *)pan_section_ptr(tmpl, TILER_JOB, DRAW);
+      const uint64_t layer_tsd = mali_v5_layer_tsd(r, l);
+      dw[28] = (uint32_t)layer_tsd;
+      dw[29] = (uint32_t)(layer_tsd >> 32);
+      BITSET_SET(r->v5_layers_used, l);
+      mali_v5_pass_select_layer(cmd, l);
+#endif
       struct mali_jm_chain *c = mali_jm_cmd_pass_vtc(cmd);
       struct mali_ptr job =
          mali_jm_cmd_add_job(cmd, c, MALI_JOB_TYPE_TILER, pan_size(TILER_JOB), barrier, 0);
@@ -435,10 +512,16 @@ MALI_PER_ARCH(cmd_fb_barrier)(struct mali_cmd_buffer *cmd)
       return;
    pan_cast_and_pack(rsd.cpu, RENDERER_STATE, cfg) {
       cfg.properties.depth_source = MALI_DEPTH_SOURCE_FIXED_FUNCTION;
+#if PAN_ARCH >= 6
       cfg.properties.allow_forward_pixel_to_kill = false;
       cfg.properties.allow_forward_pixel_to_be_killed = false;
       cfg.properties.zs_update_operation = MALI_PIXEL_KILL_FORCE_EARLY;
       cfg.properties.pixel_kill_operation = MALI_PIXEL_KILL_FORCE_EARLY;
+#else
+      cfg.properties.force_early_z = true;
+      /* 0 is "never": Midgard's alpha test would kill every fragment. */
+      cfg.stencil_mask_misc.alpha_test_compare_function = MALI_FUNC_ALWAYS;
+#endif
       cfg.multisample_misc.sample_mask = 0xffff;
       cfg.multisample_misc.depth_function = MALI_FUNC_ALWAYS;
       cfg.multisample_misc.depth_write_mask = false;
@@ -448,9 +531,11 @@ MALI_PER_ARCH(cmd_fb_barrier)(struct mali_cmd_buffer *cmd)
       pan_cast_and_pack((uint8_t *)rsd.cpu + pan_size(RENDERER_STATE) + i * pan_size(BLEND), BLEND,
                         cfg) {
          cfg.enable = false;
+#if PAN_ARCH >= 6
          cfg.internal.mode = MALI_BLEND_MODE_OFF;
          /* Not read in this mode; the v7 packer asserts it is at least 1. */
          cfg.internal.fixed_function.num_comps = 4;
+#endif
       }
    }
    struct mali_draw_packed dcd;
@@ -549,6 +634,11 @@ MALI_PER_ARCH(cmd_render_end)(struct mali_cmd_buffer *cmd)
 
    if (MALI_PER_ARCH(fb_pass_has_work)(r) && !vk_command_buffer_has_error(&cmd->vk)) {
       bool ok = mali_fb_alloc_tsd(cmd, r);
+#if PAN_ARCH == 5
+      /* Preload quads need the tiler even in a pass with no draws. */
+      if (ok && mali_v5_fb_needs_preload(r))
+         ok = MALI_PER_ARCH(cmd_render_tiler)(cmd);
+#endif
       uint32_t fbd_size = 0;
       const uint64_t fbds = ok ? MALI_PER_ARCH(fb_build)(cmd, r, &fbd_size) : 0;
       if (!fbds) {

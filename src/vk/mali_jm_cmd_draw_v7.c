@@ -77,8 +77,17 @@
 #include "mali_measure.h"
 #include "mali_rsd_v7.h"
 
-#if PAN_ARCH != 7
-#error "mali_jm_cmd_draw_v7.c is the Bifrost (PAN_ARCH 7) job manager back half"
+#if PAN_ARCH != 5 && PAN_ARCH != 7
+#error "mali_jm_cmd_draw_v7.c is the job manager back half of PAN_ARCH 5 and 7"
+#endif
+
+#if PAN_ARCH == 5
+/* Midgard's swizzles, where Bifrost names component orders. */
+#define MALI_RGB_COMPONENT_ORDER_0000 PAN_V6_SWIZZLE(0, 0, 0, 0)
+#define MALI_RGB_COMPONENT_ORDER_0001 PAN_V6_SWIZZLE(0, 0, 0, 1)
+#define MALI_RGB_COMPONENT_ORDER_R000 PAN_V6_SWIZZLE(R, 0, 0, 1)
+#define MALI_RGB_COMPONENT_ORDER_RGBA PAN_V6_SWIZZLE(R, G, B, A)
+#define MALI_V7_UNSUPPORTED(what) mesa_loge("malisx2: Midgard: %s is not supported yet", what)
 #endif
 
 /* ---------------------------------------------------------------------- */
@@ -159,6 +168,30 @@ varying_format(gl_varying_slot loc, enum pipe_format pfmt)
    }
 }
 
+#if PAN_ARCH == 5
+/* What a Midgard fragment shader reads through a special varying buffer. */
+static bool
+v5_fs_special(gl_varying_slot loc, struct MALI_ATTRIBUTE *cfg)
+{
+   switch (loc) {
+   case VARYING_SLOT_POS:
+      cfg->buffer_index = MALI_V5_VARY_BUF_FRAGCOORD;
+      cfg->format = (MALI_RGBA32F << 12) | pan_get_default_swizzle(4);
+      return true;
+   case VARYING_SLOT_FACE:
+      cfg->buffer_index = MALI_V5_VARY_BUF_FACE;
+      cfg->format = (MALI_R32I << 12) | pan_get_default_swizzle(1);
+      return true;
+   case VARYING_SLOT_PNTC:
+      cfg->buffer_index = MALI_V5_VARY_BUF_PNTCOORD;
+      cfg->format = (MALI_RGBA32F << 12) | pan_get_default_swizzle(4);
+      return true;
+   default:
+      return false;
+   }
+}
+#endif
+
 /*
  * panvk's emit_varying_attrs: one Attribute descriptor per slot of a
  * stage's varying layout (descriptor i is the LEA_ATTR or LD_VAR index i
@@ -186,6 +219,10 @@ emit_varying_attrs(struct mali_cmd_buffer *cmd, const struct pan_varying_layout 
          if (!slot)
             continue;
          const gl_varying_slot loc = slot->location;
+#if PAN_ARCH == 5
+         if (out == &cmd->jm.draw.fs_vary && v5_fs_special(loc, &cfg))
+            continue;
+#endif
          /* The hardware varyings (the position, point size and the like)
           * are the ones outside the generic section: a built-in the layout
           * keeps in it, such as the clip distances, links as a generic
@@ -204,7 +241,8 @@ emit_varying_attrs(struct mali_cmd_buffer *cmd, const struct pan_varying_layout 
             cfg.offset = buf_offsets[loc];
             cfg.format = varying_format(loc, pfmt);
          }
-         cfg.offset_enable = false;
+         /* Midgard adds the offset only when told to (panfrost). */
+         cfg.offset_enable = PAN_ARCH <= 5;
       }
    }
    *out = p.gpu;
@@ -339,6 +377,7 @@ blend_alpha_one_store(const struct mali_blend_eq *eq)
  * attachment i's whatever output location feeds it: the shader's BLEND
  * for that location reads slot i (mali_shader.c lower_sysvals).
  */
+#if PAN_ARCH >= 6
 static bool
 emit_blend_descs(struct mali_cmd_buffer *cmd, void *out, uint32_t count, uint64_t fs_code)
 {
@@ -452,6 +491,83 @@ emit_blend_descs(struct mali_cmd_buffer *cmd, void *out, uint32_t count, uint64_
    return true;
 }
 
+#else
+/* Midgard's Blend descriptors: an equation, or a blend shader's address. */
+static bool
+emit_blend_descs(struct mali_cmd_buffer *cmd, void *out, uint32_t count, uint64_t fs_code)
+{
+   struct mali_gfx_draw_state *d = &cmd->gfx.draw;
+   const struct mali_graphics_pipeline *p = d->pipeline;
+   const struct mali_gfx_baked *bk = mali_gfx_cur_baked(cmd, p);
+   const struct mali_render_state *r = &cmd->gfx.render;
+   struct mali_blend_packed *descs = out;
+
+   d->blend_shader_mask = 0;
+   cmd->jm.draw.v5_last_blend_pc = 0;
+   for (uint32_t i = 0; i < count; i++) {
+      const struct mali_blend_rt_baked *rt = i < bk->rt_count ? &bk->blend[i] : NULL;
+      const bool have_rt = i < r->desc.rt_count && r->desc.rt[i].image;
+      if (!p->fs || !rt || rt->mode == MALI_BLEND_RT_OFF || !have_rt) {
+         pan_pack(&descs[i], BLEND, cfg) {
+            cfg.enable = false;
+         }
+         continue;
+      }
+      const enum pipe_format fmt = r->desc.rt[i].format;
+      /* Midgard needs a blend shader for any format it can't convert in
+       * hardware, even for an opaque store (panfrost_get_blend). */
+      /* The fixed-function constant is one value for all channels. */
+      const bool mixed_constant =
+         rt->constant_mask &&
+         !mali_gfx_homogeneous_constant(rt->constant_mask,
+                                        cmd->vk.dynamic_graphics_state.cb.blend_constants);
+      if (rt->mode == MALI_BLEND_RT_SHADER || mixed_constant ||
+          !GENX(pan_blendable_format_from_pipe_format)(fmt)->internal) {
+         const uint64_t pc = mali_gfx_blend_shader_for(cmd, p, i);
+         if (!pc) {
+            vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
+            return false;
+         }
+         pan_pack(&descs[i], BLEND, cfg) {
+            cfg.srgb = util_format_is_srgb(fmt);
+            cfg.round_to_fb_precision = true;
+            cfg.load_destination = rt->load_destination;
+            cfg.blend_shader = true;
+            cfg.shader_pc = pc;
+         }
+         d->blend_shader_mask |= BITFIELD_BIT(i);
+         cmd->jm.draw.v5_last_blend_pc = pc;
+         continue;
+      }
+      if (rt->mode == MALI_BLEND_RT_FIXED_FUNCTION) {
+         const struct vk_dynamic_graphics_state *st =
+            p->bind.dynamic ? &cmd->vk.dynamic_graphics_state : &p->state;
+         pan_pack(&descs[i], BLEND, cfg) {
+            cfg.srgb = util_format_is_srgb(fmt);
+            cfg.round_to_fb_precision = true;
+            cfg.load_destination = rt->load_destination;
+            if (rt->constant_mask)
+               cfg.blend_constant = st->cb.blend_constants[ffs(rt->constant_mask) - 1];
+         }
+         descs[i].opaque[2] = rt->equation;
+         continue;
+      }
+      pan_pack(&descs[i], BLEND, cfg) {
+         cfg.srgb = util_format_is_srgb(fmt);
+         cfg.round_to_fb_precision = true;
+         cfg.equation.rgb.a = MALI_BLEND_OPERAND_A_SRC;
+         cfg.equation.rgb.b = MALI_BLEND_OPERAND_B_SRC;
+         cfg.equation.rgb.c = MALI_BLEND_OPERAND_C_ZERO;
+         cfg.equation.alpha.a = MALI_BLEND_OPERAND_A_SRC;
+         cfg.equation.alpha.b = MALI_BLEND_OPERAND_B_SRC;
+         cfg.equation.alpha.c = MALI_BLEND_OPERAND_C_ZERO;
+         cfg.equation.color_mask = rt->eq.color_mask;
+      }
+   }
+   return true;
+}
+#endif /* PAN_ARCH >= 6 */
+
 /*
  * v7 has no Scissor word and no Minimum/Maximum Z in the Draw: the box and
  * the depth range go in a Viewport descriptor the Tiler job's Draw points at
@@ -545,7 +661,7 @@ emit_varying_bufs(struct mali_cmd_buffer *cmd, const struct mali_jm_draw_tmpl *t
    for (unsigned i = 0; i < MALI_V7_VARY_BUF_COUNT; i++) {
       const uint64_t size =
          rec ? 0 : (uint64_t)dd->padded_count * di->instance_count * t->vary_stride[i];
-      if (rec) {
+      if (rec && i < MALI_IDRAW_VARY_BUFS) {
          rec->vary_stride[i] = t->vary_stride[i];
          rec->vary_max[i] =
             t->vary_stride[i] ? MALI_V7_IDRAW_ARENA_DATA / t->vary_stride[i] : UINT32_MAX;
@@ -564,6 +680,20 @@ emit_varying_bufs(struct mali_cmd_buffer *cmd, const struct mali_jm_draw_tmpl *t
          cfg.pointer = addrs[i];
       }
    }
+#if PAN_ARCH == 5
+   pan_pack(&descs[MALI_V5_VARY_BUF_FRAGCOORD], ATTRIBUTE_BUFFER, cfg) {
+      cfg.special = MALI_ATTRIBUTE_SPECIAL_FRAG_COORD;
+      cfg.type = 0;
+   }
+   pan_pack(&descs[MALI_V5_VARY_BUF_FACE], ATTRIBUTE_BUFFER, cfg) {
+      cfg.special = MALI_ATTRIBUTE_SPECIAL_FRONT_FACING;
+      cfg.type = 0;
+   }
+   pan_pack(&descs[MALI_V5_VARY_BUF_PNTCOORD], ATTRIBUTE_BUFFER, cfg) {
+      cfg.special = MALI_ATTRIBUTE_SPECIAL_POINT_COORD_MIN_Y;
+      cfg.type = 0;
+   }
+#endif
    memcpy(bufs.cpu, descs, sizeof(descs));
    if (rec)
       rec->vary_bufs = bufs.gpu;
@@ -718,9 +848,11 @@ emit_attributes(struct mali_cmd_buffer *cmd, const struct mali_graphics_pipeline
    const unsigned num_vbs = util_last_bit(vi->bindings_valid);
    const unsigned num_imgs = p->vs->v7.count[MALI_V7_DESC_TABLE_IMG];
    const unsigned num_attribs =
-      num_imgs ? MALI_MAX_VS_ATTRIBS
+      num_imgs ? MALI_VS_IMG_ATTRIB_BASE
                : MAX2(util_last_bit(vi->attributes_valid), p->vs->info.attribute_count);
-   const unsigned buf_count = (num_vbs + num_imgs) * 2;
+   /* Midgard reads gl_VertexID and gl_InstanceID as attributes, each with an
+    * Attribute Buffer of its own behind the bindings'. */
+   const unsigned buf_count = (num_vbs + num_imgs) * 2 + (PAN_ARCH == 5 ? 2 : 0);
    assert(buf_count <= MALI_V7_ATTRIB_BUF_RECORDS);
 
    struct mali_ptr bufs = mali_cmd_alloc(cmd, (buf_count + 1) * pan_size(ATTRIBUTE_BUFFER),
@@ -737,8 +869,13 @@ emit_attributes(struct mali_cmd_buffer *cmd, const struct mali_graphics_pipeline
 
    /* Packed in cached memory, then copied to write-combined command memory. */
    struct mali_attribute_buffer_packed bdescs[2 * MALI_MAX_VBS + 1];
+#if PAN_ARCH == 5
+   struct mali_attribute_packed adescs[PAN_MAX_ATTRIBUTE];
+   assert(num_vbs <= MALI_MAX_VBS && num_attribs <= PAN_MAX_ATTRIBUTE);
+#else
    struct mali_attribute_packed adescs[MALI_MAX_VS_ATTRIBS];
    assert(num_vbs <= MALI_MAX_VBS && num_attribs <= MALI_MAX_VS_ATTRIBS);
+#endif
 
    for (unsigned b = 0; b < num_vbs; b++) {
       if ((vi->bindings_valid & BITFIELD_BIT(b)) && d->vb[b].addr) {
@@ -754,8 +891,20 @@ emit_attributes(struct mali_cmd_buffer *cmd, const struct mali_graphics_pipeline
          memset(&bdescs[2 * b], 0, 2 * sizeof(bdescs[0]));
       }
    }
+#if PAN_ARCH == 5
+   /* Behind the vertex shader's image pairs, which start at 2 * num_vbs:
+    * a shader with both read its image as gl_VertexID. */
+   const unsigned special = 2 * (num_vbs + num_imgs);
+   struct mali_attribute_buffer_packed sdescs[3];
+   pan_vertex_id(dd->padded_count, (struct mali_attribute_vertex_id_packed *)&sdescs[0],
+                 di->instance_count > 1);
+   pan_instance_id(dd->padded_count, (struct mali_attribute_instance_id_packed *)&sdescs[1],
+                   di->instance_count > 1);
+   memset(&sdescs[2], 0, sizeof(sdescs[0]));
+#else
    /* The terminator (behind the images when the shader has any). */
    memset(&bdescs[2 * num_vbs], 0, sizeof(bdescs[0]));
+#endif
 
    for (unsigned i = 0; i < num_attribs; i++) {
       if (!(vi->attributes_valid & BITFIELD_BIT(i))) {
@@ -805,17 +954,44 @@ emit_attributes(struct mali_cmd_buffer *cmd, const struct mali_graphics_pipeline
       }
    }
 
+#if PAN_ARCH == 5
+   const uint32_t r32ui = GENX(pan_format_from_pipe_format)(PIPE_FORMAT_R32_UINT)->hw;
+   if (num_attribs > PAN_VERTEX_ID) {
+      pan_pack(&adescs[PAN_VERTEX_ID], ATTRIBUTE, cfg) {
+         cfg.buffer_index = special;
+         cfg.format = r32ui;
+      }
+      pan_pack(&adescs[PAN_INSTANCE_ID], ATTRIBUTE, cfg) {
+         cfg.buffer_index = special + 1;
+         cfg.format = r32ui;
+      }
+   }
+#endif
+
+#if PAN_ARCH == 5
+   /* The vertex buffers' pairs, then (images aside) the two special
+    * buffers and the terminator, which end the table at buf_count. */
+   memcpy(bufs.cpu, bdescs, 2 * num_vbs * sizeof(bdescs[0]));
+   memcpy((uint8_t *)bufs.cpu + special * pan_size(ATTRIBUTE_BUFFER), sdescs, sizeof(sdescs));
+   assert(special + 2 == buf_count);
+   if (num_imgs) {
+#else
    if (!num_imgs) {
       memcpy(bufs.cpu, bdescs, (buf_count + 1) * sizeof(bdescs[0]));
    } else {
       memcpy(bufs.cpu, bdescs, 2 * num_vbs * sizeof(bdescs[0]));
       memcpy((uint8_t *)bufs.cpu + buf_count * pan_size(ATTRIBUTE_BUFFER), &bdescs[2 * num_vbs],
              sizeof(bdescs[0]));
+#endif
       /* The vertex shader's image table: the copy fills it. */
       const uint64_t img_bufs = 2ull * num_vbs * pan_size(ATTRIBUTE_BUFFER);
-      const uint64_t img_attrs = (uint64_t)MALI_MAX_VS_ATTRIBS * pan_size(ATTRIBUTE);
+      const uint64_t img_attrs = (uint64_t)MALI_VS_IMG_ATTRIB_BASE * pan_size(ATTRIBUTE);
       vt->tables[MALI_V7_DESC_TABLE_IMG] = bufs.gpu + img_bufs;
       vt->img_attribs = attrs.gpu + img_attrs;
+#if PAN_ARCH == 5
+      vt->tables_cpu[MALI_V7_DESC_TABLE_IMG] = (uint8_t *)bufs.cpu + img_bufs;
+      vt->img_attribs_cpu = (uint8_t *)attrs.cpu + img_attrs;
+#endif
       dd->vs_img_buf_offset = 2 * num_vbs;
    }
    if (num_attribs)
@@ -825,6 +1001,9 @@ emit_attributes(struct mali_cmd_buffer *cmd, const struct mali_graphics_pipeline
    if (rec) {
       rec->attrib_bufs = bufs.gpu;
       rec->attribs = attrs.gpu;
+#if PAN_ARCH == 5
+      rec->v5_special = special;
+#endif
    }
    return true;
 }
@@ -865,12 +1044,30 @@ build_fs_rsd(struct mali_cmd_buffer *cmd, const struct mali_graphics_pipeline *p
    pan_pack(&rsd, RENDERER_STATE, cfg) {
       if (p->fs) {
          mali_v7_rsd_shader(&p->fs->info, t->fs_code, &cfg);
+#if PAN_ARCH >= 6
          if (per_sample_blend)
             cfg.preload.fragment.sample_mask_id = true;
+#endif
       }
    }
    STATIC_ASSERT(sizeof(bk->zsd) == MALI_V7_RSD_STATE_WORDS * sizeof(uint32_t));
    memcpy(&rsd.opaque[MALI_V7_RSD_STATE_WORD_FIRST], bk->zsd, sizeof(bk->zsd));
+#if PAN_ARCH == 5
+   /* A blend shader shares the fragment shader's registers (panfrost: at
+    * least 8), and word 14 holds the last one ("workaround"). */
+   if (t->v5_last_blend_pc) {
+      struct mali_renderer_properties_packed extra;
+      pan_pack_nodefaults(&extra, RENDERER_PROPERTIES, cfg) {
+         cfg.work_register_count = 8;
+      }
+      const uint32_t wr_mask = extra.opaque[0];
+      if ((rsd.opaque[MALI_V7_RSD_STATE_WORD_FIRST] & wr_mask) < wr_mask)
+         rsd.opaque[MALI_V7_RSD_STATE_WORD_FIRST] =
+            (rsd.opaque[MALI_V7_RSD_STATE_WORD_FIRST] & ~(0x1fu << 16)) | wr_mask;
+      rsd.opaque[14] = (uint32_t)t->v5_last_blend_pc;
+      rsd.opaque[15] = (uint32_t)(t->v5_last_blend_pc >> 32);
+   }
+#endif
    /* Inside an occlusion query: the properties word with the early-ZS
     * choice made for a draw that counts samples (it is zsd[0] when the
     * query changes nothing). */
@@ -976,12 +1173,20 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
       d->dirty |= MALI_GFX_DIRTY_VS_SRT;
    if (t->fs_tab.shader != p->fs)
       d->dirty |= MALI_GFX_DIRTY_FS_SRT;
+#if PAN_ARCH == 5
+   /* The FAU block's address is an entry of the uniform table, which earlier
+    * jobs may still read: a new block takes a new table. */
+   if (d->dirty & MALI_GFX_DIRTY_VS_FAU)
+      d->dirty |= MALI_GFX_DIRTY_VS_SRT;
+   if (d->dirty & MALI_GFX_DIRTY_FS_FAU)
+      d->dirty |= MALI_GFX_DIRTY_FS_SRT;
+#endif
    if (d->dirty & MALI_GFX_DIRTY_VS_SRT) {
       /* The same sets with other dynamic offsets keep the copied tables;
        * with the same dynamic buffers too, the tables and the FAU block
        * stay. */
       bool same = false;
-      if (!mali_v7_desc_refresh(cmd, p->vs, &cmd->gfx.desc, false, &t->vs_tab, &same)) {
+      if (PAN_ARCH == 5 || !mali_v7_desc_refresh(cmd, p->vs, &cmd->gfx.desc, false, &t->vs_tab, &same)) {
          if (vk_command_buffer_has_error(&cmd->vk) ||
              !mali_v7_desc_prepare(cmd, p->vs, &cmd->gfx.desc, false, &t->vs_tab))
             return false;
@@ -991,19 +1196,19 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
       d->vs_sets_dirty = 0;
       /* The set addresses and the uniform buffer words in FAU follow the
        * tables (mali_gfx_update_dirty leaves the second to this). */
-      if (!same && (p->vs->v7.needs_set_addrs || p->vs->fau.ubo_push_count))
+      if (!same && (PAN_ARCH == 5 || p->vs->v7.needs_set_addrs || p->vs->fau.ubo_push_count))
          d->dirty |= MALI_GFX_DIRTY_VS_FAU;
    }
    if (d->dirty & MALI_GFX_DIRTY_FS_SRT) {
       if (p->fs) {
          bool same = false;
-         if (!mali_v7_desc_refresh(cmd, p->fs, &cmd->gfx.desc, true, &t->fs_tab, &same)) {
+         if (PAN_ARCH == 5 || !mali_v7_desc_refresh(cmd, p->fs, &cmd->gfx.desc, true, &t->fs_tab, &same)) {
             if (vk_command_buffer_has_error(&cmd->vk) ||
                 !mali_v7_desc_prepare(cmd, p->fs, &cmd->gfx.desc, true, &t->fs_tab))
                return false;
             dd->fs_copy = true;
          }
-         if (!same && (p->fs->v7.needs_set_addrs || p->fs->fau.ubo_push_count))
+         if (!same && (PAN_ARCH == 5 || p->fs->v7.needs_set_addrs || p->fs->fau.ubo_push_count))
             d->dirty |= MALI_GFX_DIRTY_FS_FAU;
       } else {
          memset(&t->fs_tab, 0, sizeof(t->fs_tab));
@@ -1032,7 +1237,11 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
          return false;
       /* The RSD's preload.uniform_count is the shader's FAU word count;
        * the block built here has as many words. */
+#if PAN_ARCH == 5
+      mali_v5_fau_ubo(p->vs, &t->vs_tab, v & BITFIELD64_MASK(56));
+#else
       assert((v >> 56) == DIV_ROUND_UP(p->vs->info.fau.count, 2));
+#endif
       t->vs_fau = v & BITFIELD64_MASK(56);
       dd->vs_ubo_copy = p->vs->fau.ubo_push_count && t->vs_fau;
       t->raw_vertex_offset = dd->raw_vertex_offset;
@@ -1044,7 +1253,12 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
       }
       if (!mali_gfx_build_fs_fau(cmd, &sv, &v))
          return false;
+#if PAN_ARCH == 5
+      if (p->fs)
+         mali_v5_fau_ubo(p->fs, &t->fs_tab, v & BITFIELD64_MASK(56));
+#else
       assert(!p->fs || (v >> 56) == DIV_ROUND_UP(p->fs->info.fau.count, 2));
+#endif
       t->fs_fau = v & BITFIELD64_MASK(56);
       dd->fs_ubo_copy = p->fs && p->fs->fau.ubo_push_count && t->fs_fau;
    }
@@ -1056,7 +1270,12 @@ prepare_draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di, struc
    if (d->dirty & MALI_GFX_DIRTY_PASS) {
       /* Layer 0's context, or the view's (file comment). */
       t->tiler = mali_jm_pass_tiler(r, d->view_index);
+#if PAN_ARCH == 5
+      /* The view's own framebuffer descriptor names its polygon list. */
+      t->tsd = mali_v5_layer_tsd(r, d->view_index);
+#else
       t->tsd = r->tsd;
+#endif
    }
 
    d->dirty = 0;
@@ -1228,6 +1447,11 @@ emit_tiler_job(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di,
    const struct mali_jm_draw_tmpl *t = &cmd->jm.draw;
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
 
+#if PAN_ARCH == 5
+   /* The layer has a polygon list only once a Tiler job writes it: a
+    * pass whose draws were all discarded keeps the empty list. */
+   BITSET_SET(cmd->gfx.render.v5_layers_used, cmd->gfx.draw.view_index);
+#endif
    memcpy(pan_section_ptr(tj.cpu, TILER_JOB, INVOCATION), invocation, sizeof(*invocation));
 
    /* panvk_emit_tiler_primitive: the baked flags (the pipeline's
@@ -1263,10 +1487,12 @@ emit_tiler_job(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di,
       else
          cfg.fixed_sized = t->lines ? dyn->rs.line.width : 1.0f;
    }
+#if PAN_ARCH >= 6
    pan_section_pack(tj.cpu, TILER_JOB, TILER, cfg) {
       cfg.address = t->tiler;
    }
    pan_section_pack(tj.cpu, TILER_JOB, PADDING, cfg);
+#endif
 
    /* panvk_emit_tiler_dcd, with the baked culling bits ORed into word 0. */
    const uint32_t prims_per_instance =
@@ -1328,6 +1554,32 @@ draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    }
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
+#if PAN_ARCH == 5
+   /* A vertex shader the compiler emptied (it writes no position or
+    * varyings, e.g. CTS glsl.logical_copy.undefined_memory) has no code:
+    * its RSD would point the Vertex job at address 0, which runs until the
+    * kernel stops the job (0x4) and loses the device. Without a position
+    * the draw's results are undefined, so it is skipped. */
+   if (!d->pipeline->vs->bin_size)
+      return;
+   {
+      /* An empty scissor box: Midgard's tiler rejects the coordinates that
+       * would describe it, and nothing can be drawn anyway. */
+      const VkViewport *ev = &cmd->vk.dynamic_graphics_state.vp.viewports[0];
+      const VkRect2D *es = &cmd->vk.dynamic_graphics_state.vp.scissors[0];
+      const int x0 = MAX2(es->offset.x, (int)ev->x);
+      const int x1 = MIN3(es->offset.x + (int)es->extent.width, (int)(ev->x + ev->width), (int)r->desc.width);
+      const int y0 = MAX2(es->offset.y, (int)MIN2(ev->y, ev->y + ev->height));
+      const int y1 = MIN3(es->offset.y + (int)es->extent.height, (int)MAX2(ev->y, ev->y + ev->height),
+                          (int)r->desc.height);
+      if (x1 <= x0 || y1 <= y0)
+         return;
+   }
+   /* The preload's quads first (they tile every layer), then the view's layer. */
+   if (!MALI_PER_ARCH(cmd_render_tiler)(cmd))
+      return;
+   mali_v5_pass_select_layer(cmd, d->view_index);
+#endif
 
    const struct mali_graphics_pipeline *p = d->pipeline;
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
@@ -1505,7 +1757,6 @@ draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
       cfg.textures = t->vs_tab.tables[MALI_V7_DESC_TABLE_TEXTURE];
       cfg.samplers = t->vs_tab.tables[MALI_V7_DESC_TABLE_SAMPLER];
    }
-
    if (tiling) {
       struct mali_ptr tj = mali_cmd_alloc(cmd, pan_size(TILER_JOB), 128);
       if (!tj.cpu)
@@ -1884,6 +2135,12 @@ draw_indirect_call(struct mali_cmd_buffer *cmd, const struct idraw_call *call)
       return;
    /* vkCmdSetIndexRangeMALISX2 names a direct draw. */
    cmd->jm.idx_hint.set = false;
+#if PAN_ARCH == 5
+   /* As in draw(). */
+   if (!MALI_PER_ARCH(cmd_render_tiler)(cmd))
+      return;
+   mali_v5_pass_select_layer(cmd, d->view_index);
+#endif
    for (uint32_t i = 0; i < call->draws && !vk_command_buffer_has_error(&cmd->vk); i++)
       draw_indirect(cmd, call, i);
 }
@@ -1974,6 +2231,7 @@ MALI_PER_ARCH(CmdDrawIndexedIndirectCount)(VkCommandBuffer commandBuffer, VkBuff
    draw_indirect_any(cmd, &call);
 }
 
+#if PAN_ARCH == 7
 /* vkCmdSetDepthCullMALISX2 (malisx2's own, from vkGetDeviceProcAddr; what
  * the flags mean: mali_vk.h). */
 VKAPI_ATTR void VKAPI_CALL
@@ -2005,6 +2263,7 @@ MALI_PER_ARCH(CmdSetDepthCullBelowMALISX2)(VkCommandBuffer commandBuffer, VkBool
       cmd->jm.depth_cull_below = depth;
    }
 }
+#endif
 
 /*
  * vkCmdSetIndexRangeMALISX2 (malisx2's own, from vkGetDeviceProcAddr):

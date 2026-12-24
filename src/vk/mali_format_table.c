@@ -125,6 +125,11 @@ MALI_PER_ARCH(format_image_features)(const struct mali_physical_device *pdev, Vk
    const enum pipe_format p = vk_format_to_pipe_format(format);
    if (!pipe_format_supported(pdev, p))
       return 0;
+#if PAN_ARCH == 5
+   /* The raw copies only do power-of-two block sizes. */
+   if (!util_is_power_of_two_nonzero(util_format_get_blocksize(p)))
+      return 0;
+#endif
 
    /* The copies between buffers and images move a texel as one unsigned
     * integer of 1, 2, 4, 8 or 16 bytes (mali_cmd_image.c uint_format), so
@@ -148,7 +153,10 @@ MALI_PER_ARCH(format_image_features)(const struct mali_physical_device *pdev, Vk
    }
 
    if (f->bind & PAN_BIND_RENDER_TARGET) {
-      feat |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+      /* Midgard writes this one back with its channels swapped at 4x, and Vulkan
+       * doesn't require it as an attachment. */
+      if (!(PAN_ARCH == 5 && p == PIPE_FORMAT_A4R4G4B4_UNORM))
+         feat |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
       /* The blob reports no blending for integer formats (R32_UINT is
        * 0xcc87); Vulkan never blends them. */
       if (!integer)

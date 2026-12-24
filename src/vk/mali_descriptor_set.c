@@ -1113,7 +1113,7 @@ MALI_PER_ARCH(descriptor_set_write)(struct mali_descriptor_set *set, uint32_t wr
       write_descriptors(set, &writes[i]);
 }
 
-#if PAN_ARCH < 9
+#if PAN_ARCH == 7
 /* ---------------------------------------------------------------------- */
 /* v7 null descriptors                                                     */
 

@@ -168,7 +168,7 @@ shader_desc_idx(struct lower_desc_ctx *ctx, uint32_t set, uint32_t binding,
       idx += ctx->others[MALI_V7_DESC_TABLE_UBO].count;
    } else if (map == &ctx->others[MALI_V7_DESC_TABLE_IMG]) {
       /* Images follow the vertex attributes in the attribute table. */
-      idx += ctx->stage == MESA_SHADER_VERTEX ? MALI_MAX_VS_ATTRIBS : 0;
+      idx += ctx->stage == MESA_SHADER_VERTEX ? MALI_VS_IMG_ATTRIB_BASE : 0;
    }
    return idx;
 }
@@ -436,6 +436,17 @@ load_tex_size(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *deref
       return nir_udiv(b, nir_channel(b, stride_size, 1), nir_channel(b, stride_size, 0));
    }
 
+#if PAN_ARCH == 5
+   /* v5.xml: depth at byte 12 or array size at 14, width and height at byte 8. */
+   nir_def *wh = load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_TEXTURE, 8, 2, 16);
+   nir_def *depth_or_layers = load_resource_deref_desc(
+      b, ctx, deref, MALI_SUBDESC_TEXTURE, dim == GLSL_SAMPLER_DIM_3D ? 12 : 14, 1, 16);
+   nir_def *sz = is_array && dim == GLSL_SAMPLER_DIM_1D
+                    ? nir_vec2(b, nir_channel(b, wh, 0), depth_or_layers)
+                    : nir_vec3(b, nir_channel(b, wh, 0), nir_channel(b, wh, 1),
+                               depth_or_layers);
+   return nir_iadd_imm(b, nir_pad_vector_imm_int(b, sz, 0, 4), 1);
+#else
    /* Words 0 and 1: the null mark, then width and height. */
    nir_def *w01 = load_tex_words(b, ctx, deref, 2);
    nir_def *w_h = nir_channel(b, w01, 1);
@@ -448,25 +459,36 @@ load_tex_size(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *deref
                                                         : nir_vec3(b, w, h, depth_or_layers);
    sz = nir_pad_vector_imm_int(b, sz, 0, 4);
    return zero_if_null_tex(b, nir_channel(b, w01, 0), nir_iadd_imm(b, sz, 1));
+#endif
 }
 
 static nir_def *
 load_tex_levels(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *deref)
 {
+#if PAN_ARCH == 5
+   nir_def *word3 = load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_TEXTURE, 20, 1, 32);
+   return nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, word3, 24), 0xff), 1);
+#else
    nir_def *w = load_tex_words(b, ctx, deref, 3);
    nir_def *word2 = nir_channel(b, w, 2);
    return zero_if_null_tex(b, nir_channel(b, w, 0),
                            nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, word2, 16), 0x1f), 1));
+#endif
 }
 
 static nir_def *
 load_tex_samples(nir_builder *b, struct lower_desc_ctx *ctx, nir_deref_instr *deref)
 {
+#if PAN_ARCH == 5
+   nir_def *word1 = load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_TEXTURE, 12, 1, 32);
+   return nir_iadd_imm(b, nir_iand_imm(b, word1, 0xffff), 1);
+#else
    nir_def *w = load_tex_words(b, ctx, deref, 4);
    nir_def *word3 = nir_channel(b, w, 3);
    return zero_if_null_tex(
       b, nir_channel(b, w, 0),
       nir_ishl(b, nir_imm_int(b, 1), nir_iand_imm(b, nir_ushr_imm(b, word3, 13), 0x7)));
+#endif
 }
 
 /* v for an image whose stride word is stride, zero for the null image
@@ -560,6 +582,18 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, struct lower_desc_ctx *ctx)
       return true;
    }
 
+#if PAN_ARCH == 5
+   /* The sampler's first four words (v5_lower_query_lod, mali_shader.c). */
+   if (tex->op == nir_texop_sampler_descriptor_amd) {
+      int samp_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+      assert(samp_src_idx >= 0);
+      nir_deref_instr *deref = nir_src_as_deref(tex->src[samp_src_idx].src);
+      nir_def_replace(&tex->def,
+                      load_resource_deref_desc(b, ctx, deref, MALI_SUBDESC_SAMPLER, 0, 4, 32));
+      return true;
+   }
+#endif
+
    /* nir_lower_input_attachments leaves the attachment index in
     * texture_index (and a texture_offset for an array of attachments).
     * The deref carries the same information and this pass turns it into
@@ -648,6 +682,16 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, struct lower_desc_ctx *ctx)
 
       const uint32_t texture_index =
          shader_desc_idx(ctx, set, binding, MALI_SUBDESC_TEXTURE) + index_imm;
+#if PAN_ARCH == 5
+      /* Midgard's texel fetch takes no texture from a register: v5_txf_ladder
+       * (mali_shader.c) turns this one into fetches with constant indices. */
+      if (index_ssa && (tex->op == nir_texop_txf || tex->op == nir_texop_txf_ms) &&
+          max_idx < MALI_V5_TXF_LADDER_MAX) {
+         nir_tex_instr_add_src(tex, nir_tex_src_texture_offset, index_ssa);
+         tex->texture_index = texture_index;
+         tex->backend_flags = MALI_V5_TXF_LADDER_MARK | (max_idx + 1);
+      } else
+#endif
       if (index_ssa) {
          nir_tex_instr_add_src(tex, nir_tex_src_texture_offset,
                                nir_iadd_imm(b, index_ssa, texture_index));

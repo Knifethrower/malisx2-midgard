@@ -282,6 +282,15 @@ image_format_properties(const struct mali_physical_device *pdev,
       enum pipe_format planes[MALI_IMAGE_MAX_PLANES];
       mali_format_planes(info->format, planes);
       samples = mali_physical_device_sample_counts(pdev, util_format_get_blocksize(planes[0]));
+      /* Midgard: integer targets stay single-sampled, which Vulkan allows
+       * (sampledImageIntegerSampleCounts is 1 here). */
+      if (pdev->arch == 5 && util_format_is_pure_integer(planes[0]))
+         samples = VK_SAMPLE_COUNT_1_BIT;
+      /* A Midgard blend shader stores at most 128 bits per pixel, and these
+       * formats need one at 4x. */
+      if (pdev->arch == 5 && util_format_get_blocksize(planes[0]) > 4 &&
+          !util_format_is_depth_or_stencil(planes[0]))
+         samples = VK_SAMPLE_COUNT_1_BIT;
    }
 
    *props = (VkImageFormatProperties) {

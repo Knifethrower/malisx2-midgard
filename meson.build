@@ -29,11 +29,12 @@ project(
 )
 
 # Every arch we generate genxml packers and a pixel-format library for, and
-# build the per-arch vk/ files for (src/meson.build), Mesa numbering: 7 for
+# build the per-arch vk/ files for (src/meson.build), Mesa numbering: 5 for
+# Midgard (the T860's job-manager back half; 6's pixel formats too), 7 for
 # the G52's and 9 for the G57's job-manager back half, 10 for the G610's
 # and G710's, 11 for the G615's, 12 for the G720's and 13 for the G925's
 # command-stream back half. The device's arch picks one at vkCreateDevice.
-pan_archs = [7, 9, 10, 11, 12, 13]
+pan_archs = [5, 6, 7, 9, 10, 11, 12, 13]
 
 # The arch the tests and the host-side tools build their command-stream
 # code for when they need one: the G615's.
@@ -51,13 +52,13 @@ add_languages('rust', required : true, native : true)
 rustc = meson.get_compiler('rust')
 rust = import('rust')
 
-# Mesa: branch malisx2 of github.com/bmdhacks/armsx2-turnip (upstream Mesa
-# plus our kraid changes) at this commit, checked out (or symlinked) at
+# Mesa: branch malisx2-midgard-0.8.0 of github.com/Knifethrower/armsx2-turnip
+# (malisx2's pin d0364bdf plus five commits for Midgard) at this commit, checked out (or symlinked) at
 # mesa/. Only the sources are used; Mesa's own build is not run.
-mesa_commit = 'd0364bdf33542e372a6233e6582bf3c5061dcc7e'
+mesa_commit = '75db9cfcd1fc509a9324c742467c0fa28900ae0b'
 if not fs.is_dir('mesa' / 'src' / 'panfrost')
   error('''Mesa is missing. Fetch it with:
-  git init mesa && git -C mesa fetch --depth 1 https://github.com/bmdhacks/armsx2-turnip.git @0@ && git -C mesa checkout FETCH_HEAD'''.format(mesa_commit))
+  git init mesa && git -C mesa fetch --depth 1 https://github.com/Knifethrower/armsx2-turnip.git @0@ && git -C mesa checkout FETCH_HEAD'''.format(mesa_commit))
 endif
 _mesa_head = run_command('git', '-C', meson.project_source_root() / 'mesa',
                          'rev-parse', 'HEAD', check : false)

@@ -83,14 +83,14 @@ EXCLUDE_FILES = {
 # Files only some architectures' builds compile or read: a test on the path
 # relative to the source root, and those architectures. A file several
 # tests match is hashed only for the architectures every one of them names.
-# The job-manager back half (mali_jm*) is built at 7 and 9, except its
-# draws: mali_jm_cmd_draw.c at 9 and mali_jm_cmd_draw_v7.c at 7. The
-# v7-only sources are named *_v7.c and *_v7.h. Shaders take their
+# The job-manager back half (mali_jm*) is built at 5, 7 and 9, except its
+# draws: mali_jm_cmd_draw.c at 9 and mali_jm_cmd_draw_v7.c at 5 and 7. The
+# sources only 5 and 7 build are named *_v7.c and *_v7.h. Shaders take their
 # descriptor lowering from mali_nir_lower_descriptors.c on 9 to 13
-# and from mali_nir_lower_descriptors_v7.c on 7 (mali_shader.c). Each
+# and from mali_nir_lower_descriptors_v7.c on 5 and 7 (mali_shader.c). Each
 # arch's genxml only reaches its own build.
 ARCH_ONLY = [
-    (lambda rel: rel.startswith('src/vk/mali_jm'), {7, 9}),
+    (lambda rel: rel.startswith('src/vk/mali_jm'), {5, 7, 9}),
     (lambda rel: rel == 'src/vk/mali_jm_cmd_draw.c', {9}),
     (lambda rel: rel == 'src/vk/mali_nir_lower_descriptors.c', {9, 10, 11, 12, 13}),
     (lambda rel: rel == 'src/vk/mali_event.h', {10, 11, 12, 13}),
@@ -99,8 +99,9 @@ ARCH_ONLY = [
     (lambda rel: rel == 'mesa/src/panfrost/genxml/v11.xml', {11}),
     (lambda rel: rel == 'mesa/src/panfrost/genxml/v12.xml', {12}),
     (lambda rel: rel == 'mesa/src/panfrost/genxml/v13.xml', {13}),
-    (lambda rel: (rel == 'mesa/src/panfrost/genxml/v7.xml' or
-                  rel.endswith(('_v7.c', '_v7.h'))), {7}),
+    (lambda rel: rel == 'mesa/src/panfrost/genxml/v7.xml', {7}),
+    (lambda rel: rel.endswith(('_v7.c', '_v7.h')), {5, 7}),
+    (lambda rel: rel in ('mesa/src/panfrost/genxml/v5.xml', 'src/vk/mali_jm_heap_v5.c'), {5}),
 ]
 
 

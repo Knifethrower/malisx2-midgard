@@ -89,11 +89,17 @@
 /* The G925 build (arch 13), the same. */
 #define MALI_V13_DRIVER_INFO \
    "v1.r44p1-malisx2." MALI_VERSION_STRING ".s" MALI_SHADER_CACHE_ID_V13_SHORT
+/* The Midgard build (arch 5): the same scheme, ending in its own
+ * shader cache ID. */
+#define MALI_V5_DRIVER_VERSION MALI_DRIVER_VERSION
+#define MALI_V5_DRIVER_INFO \
+   "v1.r44p1-malisx2." MALI_VERSION_STRING ".s" MALI_SHADER_CACHE_ID_V5_SHORT
 
 static inline const char *
 driver_info_for_arch(uint32_t arch)
 {
-   return arch == 7    ? MALI_V7_DRIVER_INFO
+   return arch == 5    ? MALI_V5_DRIVER_INFO
+          : arch == 7  ? MALI_V7_DRIVER_INFO
           : arch == 9  ? MALI_V9_DRIVER_INFO
           : arch == 10 ? MALI_V10_DRIVER_INFO
           : arch == 12 ? MALI_V12_DRIVER_INFO
@@ -110,7 +116,8 @@ api_version_for_arch(uint32_t arch)
 static inline uint32_t
 driver_version_for_arch(uint32_t arch)
 {
-   return arch == 7    ? MALI_V7_DRIVER_VERSION
+   return arch == 5    ? MALI_V5_DRIVER_VERSION
+          : arch == 7  ? MALI_V7_DRIVER_VERSION
           : arch == 9  ? MALI_V9_DRIVER_VERSION
           : arch == 10 ? MALI_V10_DRIVER_VERSION
                        : MALI_DRIVER_VERSION;
@@ -310,6 +317,12 @@ bool
 mali_device_name(const struct mali_kbase_gpu_props *p, char *buf, size_t size)
 {
    switch (p->arch_major) {
+   case 5:
+      /* Midgard: only the T860 has been run. */
+      if (p->product_id != 0x860)
+         return false;
+      snprintf(buf, size, "Mali-T860");
+      return true;
    case 7:
       v7_device_name(p, buf, size);
       return true;
@@ -1309,6 +1322,53 @@ device_extensions_for_arch(uint32_t arch)
    /* ARMSX2 asks for the EXT name; both share the feature structure. */
    ext.EXT_robustness2 = null_descriptor_for_arch(arch);
    ext.KHR_robustness2 = null_descriptor_for_arch(arch);
+   /* Midgard offers only the extensions that have been run on it. */
+   if (arch == 5) {
+      memset(&ext, 0, sizeof(ext));
+      ext.KHR_swapchain = true;
+      /* Mesa's common render pass objects, and what they need at 1.0. */
+      ext.KHR_create_renderpass2 = true;
+      ext.KHR_maintenance2 = true;
+      ext.KHR_multiview = true;
+      ext.EXT_host_query_reset = true;
+      ext.KHR_separate_depth_stencil_layouts = true;
+      /* Flags only (mali_pipeline.c, shared). CTS api.object_management
+       * enables it on every device below 1.3, without checking. */
+      ext.EXT_pipeline_creation_cache_control = true;
+      /* Every pass already renders through the driver's dynamic rendering
+       * (Mesa's render passes lower to it), as on the other arches. */
+      ext.KHR_dynamic_rendering = true;
+      ext.KHR_depth_stencil_resolve = true;
+      ext.EXT_shader_demote_to_helper_invocation = true;
+      ext.KHR_vulkan_memory_model = true;
+      ext.KHR_buffer_device_address = true;
+      ext.EXT_inline_uniform_block = true;
+      ext.EXT_extended_dynamic_state = true;
+      ext.EXT_extended_dynamic_state2 = true;
+      ext.EXT_image_robustness = true;
+      /* Promoted to Vulkan 1.3. */
+      ext.KHR_synchronization2 = true;
+      ext.EXT_private_data = true;
+      ext.KHR_maintenance4 = true;
+      ext.KHR_shader_terminate_invocation = true;
+      ext.KHR_zero_initialize_workgroup_memory = true;
+      ext.EXT_subgroup_size_control = true;
+      ext.KHR_shader_integer_dot_product = true;
+      ext.KHR_format_feature_flags2 = true;
+      /* Promoted extensions by name. */
+      ext.KHR_maintenance3 = true;
+      ext.KHR_copy_commands2 = true;
+      ext.KHR_descriptor_update_template = true;
+      ext.KHR_device_group = true;
+      ext.KHR_storage_buffer_storage_class = true;
+      ext.KHR_relaxed_block_layout = true;
+      ext.KHR_shader_non_semantic_info = true;
+      ext.KHR_map_memory2 = true;
+      /* KHR_sampler_mirror_clamp_to_edge: not on Midgard (B4G4R4A4 misreads
+       * with it). */
+      ext.EXT_pipeline_creation_feedback = true;
+      ext.EXT_tooling_info = true;
+   }
    return ext;
 }
 
@@ -1450,6 +1510,61 @@ get_descriptor_indexing_features(struct vk_features *f, uint32_t arch)
 static void
 get_features(struct vk_features *f, uint32_t arch)
 {
+   /* Midgard offers only the features that have been run on it. */
+   if (arch == 5) {
+      *f = (struct vk_features) {
+         .robustBufferAccess = true,
+         /* Image layouts only matter for UNDEFINED and PREINITIALIZED here. */
+         .separateDepthStencilLayouts = true,
+         .textureCompressionETC2 = true,
+         .textureCompressionASTC_LDR = true,
+         .multiview = true,
+         .occlusionQueryPrecise = true,
+         .hostQueryReset = true,
+         .pipelineCreationCacheControl = true,
+         /* gl_PointSize is clamped to 1..1024 (mali_shader.c), which the
+          * tiler draws; the limits are the other arches'. */
+         .largePoints = true,
+         /* Register-selected texture and sampler indices (Mesa's
+          * emit_texop_native); Midgard threads run alone, so the index may
+          * differ per invocation. */
+         .shaderSampledImageArrayDynamicIndexing = true,
+         /* Vulkan 1.2's required features. Timelines are
+          * Mesa's emulated ones over the binary sync (mali_sync.c), as on
+          * every arch; imageless framebuffers and std430 uniform buffers
+          * are common code; with subgroups of one, extended types and a
+          * dynamic broadcast id add nothing to basic operations. */
+         .timelineSemaphore = true,
+         .dynamicRendering = true,
+         .imagelessFramebuffer = true,
+         .uniformBufferStandardLayout = true,
+         .shaderSubgroupExtendedTypes = true,
+         .subgroupBroadcastDynamicId = true,
+         /* Vulkan 1.3's required features. */
+         .synchronization2 = true,
+         .privateData = true,
+         .maintenance4 = true,
+         .shaderTerminateInvocation = true,
+         .shaderZeroInitializeWorkgroupMemory = true,
+         .subgroupSizeControl = true,
+         .computeFullSubgroups = true,
+         .shaderIntegerDotProduct = true,
+         /* Demote (v5_lower_demote, mali_shader.c) and
+          * the memory model (scoped barriers). */
+         .shaderDemoteToHelperInvocation = true,
+         .vulkanMemoryModel = true,
+         .vulkanMemoryModelDeviceScope = true,
+         /* Buffer device address (64-bit global access). */
+         .bufferDeviceAddress = true,
+         .inlineUniformBlock = true,
+         .extendedDynamicState = true,
+         .extendedDynamicState2 = true,
+         /* Robust image access (mali_shader.c). */
+         .robustImageAccess = true,
+         /* No samplerMirrorClampToEdge: B4G4R4A4 misreads with it. */
+      };
+      return;
+   }
    *f = (struct vk_features) {
       /* Vulkan 1.0 */
       .robustBufferAccess = true,
@@ -2156,7 +2271,7 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    /* VK_EXT_inline_uniform_block (iub_for_arch): modest limits, above
     * Vulkan 1.3's minimums of 256 bytes and 4 blocks. A 4096-byte block
     * takes 129 descriptor slots. */
-   if (iub_for_arch(pdev->arch)) {
+   if (iub_for_arch(pdev->arch) || pdev->arch == 5) {
       props->maxInlineUniformBlockSize = 4096;
       props->maxPerStageDescriptorInlineUniformBlocks = 16;
       props->maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 16;
@@ -2240,7 +2355,7 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    }
 
    /* VK_EXT_subgroup_size_control (subgroup_size_control_for_arch). */
-   if (subgroup_size_control_for_arch(pdev->arch)) {
+   if (subgroup_size_control_for_arch(pdev->arch) || pdev->arch == 5) {
       props->minSubgroupSize = props->subgroupSize;
       props->maxSubgroupSize = props->subgroupSize;
       props->maxComputeWorkgroupSubgroups = wg / props->subgroupSize;
@@ -2319,6 +2434,27 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
     * 4096 16-byte entries (genxml v7.xml). Warps are 8 lanes
     * (pan_subgroup_size).
     */
+   if (p->arch_major == 5) {
+      /* Midgard reads a texel buffer through the image unit, whose
+       * coordinates and 3D continuation dimensions are 16 bits
+       * (mali_jm_desc_v7.c): Vulkan's minimum, 65536 texels. */
+      props->maxTexelBufferElements = 1u << 16;
+      /* Vulkan 1.1: subgroups of one invocation (legal: Imagination's
+       * conformant driver on the TSP does the same), basic operations
+       * only, in compute, the one stage 1.1 requires. Midgard's compiler
+       * has no subgroup instructions; v5_lower_subgroups (mali_shader.c)
+       * folds them away. */
+      props->subgroupSize = 1;
+      props->minSubgroupSize = 1;
+      props->maxSubgroupSize = 1;
+      props->maxComputeWorkgroupSubgroups = props->maxComputeWorkGroupInvocations;
+      props->subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+      props->subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT;
+      props->subgroupQuadOperationsInAllStages = false;
+      /* Integer color attachments render single-sampled (mali_formats.c). */
+      props->framebufferIntegerColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+      props->sampledImageIntegerSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+   }
    if (csf_ext_for_arch(p->arch_major)) {
       props->maxClipDistances = MALI_V11_MAX_CLIP_DISTANCES;
       props->maxCullDistances = MALI_V11_MAX_CLIP_DISTANCES;
@@ -2465,6 +2601,9 @@ get_properties(const struct mali_physical_device *pdev, const char *name,
    if (p->arch_major == 7)
       pipeline_cache_uuid(props->pipelineCacheUUID, MALI_SHADER_CACHE_ID_V7,
                           sizeof(MALI_SHADER_CACHE_ID_V7), p->gpu_id);
+   else if (p->arch_major == 5)
+      pipeline_cache_uuid(props->pipelineCacheUUID, MALI_SHADER_CACHE_ID_V5,
+                          sizeof(MALI_SHADER_CACHE_ID_V5), p->gpu_id);
    else if (p->arch_major == 9)
       pipeline_cache_uuid(props->pipelineCacheUUID, MALI_SHADER_CACHE_ID_V9,
                           sizeof(MALI_SHADER_CACHE_ID_V9), p->gpu_id);
@@ -2660,14 +2799,17 @@ physical_device_create(struct mali_instance *instance, const char *path,
    mali_kbase_destroy(kb);
 
    /* The arch has to match the frontend the kernel speaks: CSF with v10
-    * to v13, the job manager with v7 and v9. */
+    * to v13, the job manager with v5, v7 and v9. */
    const bool arch_ok =
       (mali_arch_is_csf(pdev->arch) && frontend == MALI_KBASE_FRONTEND_CSF) ||
-      (mali_arch_is_jm(pdev->arch) && frontend == MALI_KBASE_FRONTEND_JM);
+      (mali_arch_is_jm(pdev->arch) && frontend == MALI_KBASE_FRONTEND_JM &&
+       /* Midgard: only when asked for (README.md, "Midgard"). */
+       (pdev->arch != 5 || getenv("MALISX2_MIDGARD")));
    char name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
    if (!arch_ok || !mali_device_name(&pdev->props, name, sizeof(name))) {
       mesa_logw("malisx2: skipping %s: GPU product 0x%04x (arch %u) is not "
-                "one this driver was built for (arch 7 or 9 on a job-manager "
+                "one this driver was built for (arch 7 or 9, or 5 with "
+                "MALISX2_MIDGARD=1, on a job-manager "
                 "kernel, arch 10 to 13 on a command-stream kernel)", path,
                 pdev->props.product_id, pdev->props.arch_major);
       vk_free(&instance->vk.alloc, pdev);
@@ -2676,7 +2818,7 @@ physical_device_create(struct mali_instance *instance, const char *path,
 
    /* The Mali-G31 (arch 7, product major 3): an AFBC render target faults
     * (0x58) on the H700's, so it gets linear and u-interleaved images only. */
-   pdev->afbc = !(pdev->arch == 7 && pdev->props.product_major == 3);
+   pdev->afbc = pdev->arch != 5 && !(pdev->arch == 7 && pdev->props.product_major == 3);
    pdev->timestamp_hz = timestamp_frequency();
    init_memory(pdev);
    /* driverInfo carries the shader cache ID, not the commit; say which build
@@ -2742,14 +2884,16 @@ physical_device_create(struct mali_instance *instance, const char *path,
       &pdev->vk.dispatch_table, &mali_waist_physical_device_entrypoints, false);
 
    if (sync_files) {
-      pdev->vk.supported_sync_types = pdev->arch == 7    ? mali_v7_sync_types()
+      pdev->vk.supported_sync_types = pdev->arch == 5    ? mali_v5_sync_types()
+                                      : pdev->arch == 7  ? mali_v7_sync_types()
                                       : pdev->arch == 9  ? mali_v9_sync_types()
                                       : pdev->arch == 10 ? mali_v10_sync_types()
                                       : pdev->arch == 12 ? mali_v12_sync_types()
                                       : pdev->arch == 13 ? mali_v13_sync_types()
                                                          : mali_v11_sync_types();
    } else {
-      pdev->vk.supported_sync_types = pdev->arch == 7    ? mali_v7_sync_types_no_sync_file()
+      pdev->vk.supported_sync_types = pdev->arch == 5    ? mali_v5_sync_types_no_sync_file()
+                                      : pdev->arch == 7  ? mali_v7_sync_types_no_sync_file()
                                       : pdev->arch == 9  ? mali_v9_sync_types_no_sync_file()
                                       : pdev->arch == 10 ? mali_v10_sync_types_no_sync_file()
                                       : pdev->arch == 12 ? mali_v12_sync_types_no_sync_file()
@@ -2761,7 +2905,8 @@ physical_device_create(struct mali_instance *instance, const char *path,
 
    /* Compiled shaders are what pipeline caches hold. */
    pdev->vk.pipeline_cache_import_ops =
-      pdev->arch == 7    ? mali_v7_pipeline_cache_import_ops
+      pdev->arch == 5    ? mali_v5_pipeline_cache_import_ops
+      : pdev->arch == 7  ? mali_v7_pipeline_cache_import_ops
       : pdev->arch == 9  ? mali_v9_pipeline_cache_import_ops
       : pdev->arch == 10 ? mali_v10_pipeline_cache_import_ops
       : pdev->arch == 12 ? mali_v12_pipeline_cache_import_ops

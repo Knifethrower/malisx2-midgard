@@ -92,7 +92,9 @@ mali_wsi_init(struct mali_physical_device *pdev)
     * bound to the display. The first card node that opens is the one; a
     * handheld has exactly one. */
    char path[32];
-   for (unsigned i = 0; i < 4 && pdev->drm_fd < 0; i++) {
+   /* Midgard's kernel interface (10.x) can't keep an imported scanout buffer
+    * mapped: the display goes through the framebuffer device instead. */
+   for (unsigned i = 0; i < 4 && pdev->drm_fd < 0 && pdev->arch != 5; i++) {
       snprintf(path, sizeof(path), "/dev/dri/card%u", i);
       const int fd = open(path, O_RDWR | O_CLOEXEC);
       if (fd < 0)

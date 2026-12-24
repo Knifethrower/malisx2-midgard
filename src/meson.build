@@ -86,7 +86,7 @@ mali_entrypoints = custom_target(
     prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
     '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@',
     '--prefix', 'mali', '--prefix', 'mali_waist',
-    '--device-prefix', 'mali_v7', '--device-prefix', 'mali_v9',
+    '--device-prefix', 'mali_v5', '--device-prefix', 'mali_v7', '--device-prefix', 'mali_v9',
     '--device-prefix', 'mali_v10', '--device-prefix', 'mali_v11',
     '--device-prefix', 'mali_v12', '--device-prefix', 'mali_v13',
     vulkan_gen_beta_arg,
@@ -124,6 +124,7 @@ mali_shader_cache_id_h = custom_target(
   command : [prog_python, files('vk/gen_shader_cache_id.py'),
              '--root', meson.project_source_root(),
              '--arch', '11', '--arch', '10', '--arch', '12', '--arch', '13', '--arch', '9', '--arch', '7',
+             '--arch', '5',
              '--out-h', '@OUTPUT@'],
   build_always_stale : true,
 )
@@ -325,6 +326,33 @@ malisx2_vk_v7 = static_library(
   gnu_symbol_visibility : 'hidden',
 )
 
+malisx2_vk_v5 = static_library(
+  'mali_vk_v5',
+  # The job-manager back half at PAN_ARCH 5, for Midgard (mali_v5_*): the
+  # same job-chain model and files as v7, with shaders from Mesa's Midgard
+  # compiler. Its tiler heap is one fixed block (mali_jm_heap_v5.c, in place
+  # of mali_jm_heap.c). mali_nir_lower_bounded_loads.c has no per-arch name:
+  # the v7 library's copy serves both.
+  files(
+    'vk/mali_jm_cmd_buffer.c', 'vk/mali_jm_cmd_dispatch.c',
+    'vk/mali_jm_cmd_render.c', 'vk/mali_jm_event.c', 'vk/mali_jm_query.c',
+    'vk/mali_jm_queue.c', 'vk/mali_jm_sync_file.c', 'vk/mali_query.c', 'vk/mali_sync.c',
+    'vk/mali_wsi.c', 'measurement/timing_jm.c', 'measurement/recorder_jm.c',
+  ),
+  files('vk/mali_jm_cmd_draw_v7.c', 'vk/mali_jm_desc_v7.c',
+        'vk/mali_nir_lower_descriptors_v7.c',
+        'vk/mali_jm_heap_v5.c', 'vk/mali_jm_idraw_nir.c'),
+  files(mesa_src / 'panfrost' / 'lib' / 'pan_tiler.c'),
+  _vk_per_arch_files,
+  mali_entrypoints[0],   # the header only; the tables are malisx2_vk's
+  include_directories : _vk_inc,
+  c_args : [pre_args, malisx2_c_args, '-DPAN_ARCH=5',
+            '-DMALI_VERSION_STRING="@0@"'.format(meson.project_version())],
+  dependencies : [_vk_per_arch_deps, idep_pan_format_by_arch['5'],
+                  idep_pan_packers_by_arch['5']],
+  gnu_symbol_visibility : 'hidden',
+)
+
 _waist_variants = {}
 foreach measure : [false, true]
   _waist_variants += {measure.to_string() : static_library(
@@ -341,13 +369,15 @@ endforeach
 # compiler. The waist behaviour is added by the user of the dependency.
 idep_mali_vk = declare_dependency(
   link_whole : [malisx2_vk, malisx2_vk_v13, malisx2_vk_v12, malisx2_vk_v11, malisx2_vk_v10,
-                malisx2_vk_v9, malisx2_vk_v7],
+                malisx2_vk_v9, malisx2_vk_v7, malisx2_vk_v5],
   link_with : [malisx2_kbase, libpanfrost_pixel_format_by_arch['13'],
                libpanfrost_pixel_format_by_arch['12'],
                libpanfrost_pixel_format_by_arch['11'],
                libpanfrost_pixel_format_by_arch['10'],
                libpanfrost_pixel_format_by_arch['9'],
-               libpanfrost_pixel_format_by_arch['7']],
+               libpanfrost_pixel_format_by_arch['7'],
+               libpanfrost_pixel_format_by_arch['5'],
+               libpanfrost_pixel_format_by_arch['6']],
   sources : [mali_entrypoints[0]],
   include_directories : [inc_malisx2, include_directories('vk'),
                          include_directories('measurement')],

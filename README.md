@@ -1,3 +1,66 @@
+# malisx2 for Midgard
+
+This is [bmdhacks/malisx2](https://github.com/bmdhacks/malisx2) **0.8.0**
+(tag `v0.8.0`, commit 84810dd) with two additions: a back half for Midgard, for
+the Mali-T860 of the Anbernic RG552, and a backend for the Panfrost kernel
+driver, for the Mali-G31 of the Anbernic RG34XXSP. For a GPU and kernel that
+upstream already serves, use upstream: this fork adds nothing there.
+
+The commits on top of 0.8.0:
+
+| Commit | What it adds |
+|---|---|
+| kbase: the 10.x job-manager interface | the kernel interface Midgard devices ship (10.6) |
+| vk: arch 5 in the shared headers | names, structures and helpers |
+| vk: formats, images and descriptors at arch 5 | Midgard's texture, image and descriptor layouts |
+| vk: shaders and blending at arch 5 | Mesa's Midgard compiler and what it needs from the driver |
+| vk: command recording at arch 5 | render passes, draws, copies, secondary command buffers |
+| Build the arch 5 back half and offer the Mali-T860 | the library, the T860's limits and extensions, the Mesa pin |
+| wl: Wayland client headers and a loader | Wayland without linking libwayland-client |
+| kbase: a backend for the Panfrost kernel driver | see "Panfrost" |
+
+## Midgard
+
+| GPU | Kernel | Tried on |
+|---|---|---|
+| Mali-T860 | `mali_kbase` with interface 10.6 | Anbernic RG552, AmberELEC |
+
+No other Midgard GPU is offered. The driver skips the T860 unless
+`MALISX2_MIDGARD=1` is set in the environment.
+
+It reports Vulkan 1.3 and has not been through Khronos conformance. Status on
+the RG552, on a 22,298-case subset of the Vulkan conformance suite:
+**8,989 pass, 10 fail, 13,299 not supported**. Of the failures, five are sample counts
+Midgard does not have (4x MSAA on 64-bit and 128-bit color, and on stencil
+alone). Not tested on this version: games, presenting to a screen, and
+long runs.
+
+Limits worth knowing: subgroups have one invocation, geometry and
+tessellation shaders are not there, and integer and wide color targets
+are single-sampled.
+
+## Panfrost
+
+On a board that runs the open-source Panfrost kernel driver and no kbase, the
+driver uses Panfrost through its DRM interface. It serves the arch 7 GPUs
+there; kbase is tried first. `-Dwayland=true` with `-Dwayland_protocols=<tree>`
+(wayland-protocols 1.49 or newer) adds `VK_KHR_wayland_surface`.
+
+Tried on the RG34XXSP (Mali-G31, ROCKNIX) with the same conformance subset:
+**10,815 pass, 34 fail, 2 lost, 11,447 not supported**. The same code on
+kbase (RG Cube XX, also a G31) fails the same cases, except one that Panfrost
+loses: a single job that runs past the kernel's time limit
+(`point_size_10000`). 21 of the failures are secondary command buffers, which
+upstream does not implement; here only the T860 has them. Not tested on this
+version: Wayland, games, and long runs.
+
+The version of this tree before the move to 0.8.0 (based on 0.3.2) is the
+branch `midgard-0.3.2`.
+
+The rest of this file is upstream's README.
+
+---
+
 # malisx2
 
 A Vulkan driver for Arm Mali GPUs that talks to Arm's **kbase** kernel
@@ -12,8 +75,8 @@ fails.
 Packs for Android and for arm64 Linux are on the
 [releases page](https://github.com/bmdhacks/malisx2/releases). On Android,
 install the zip from the emulator's custom GPU driver setting. A board
-running only the open-source Panthor or Panfrost kernel driver is not
-covered.
+running only the open-source Panthor kernel driver is not covered (upstream
+does not cover Panfrost either; this fork does).
 
 ## GPUs
 
@@ -22,6 +85,7 @@ by the GPU's architecture when the device is created:
 
 | Mesa architecture | GPUs | Frontend | Vulkan | Tried on |
 |---|---|---|---|---|
+| v5 | Mali-T860 (this fork, see "Midgard") | job manager | 1.3 | T860 (Anbernic RG552, AmberELEC) |
 | v7 | Mali-G31, G51, G52, G76 | job manager | 1.1 | G52 (RK3562 board, ROCKNIX) |
 | v9 | Mali-G57, G68, G77, G78, G78AE | job manager | 1.3 | G57 (Anbernic RG 476H) |
 | v10 | Mali-G310, G510, G610, G710 | command stream | 1.3 | |
@@ -29,7 +93,7 @@ by the GPU's architecture when the device is created:
 | v12 | Mali-G720 | command stream | 1.3 | G720 (OPPO Reno 14 Pro, Android 16) |
 | v13 | Mali-G725, G925 | command stream | 1.3 | G925 (Samsung Galaxy Tab S11, Android 16) |
 
-Midgard, the arch 6 Bifrost parts (G71, G72) and arch 14 on are not
+Other Midgard GPUs, the arch 6 Bifrost parts (G71, G72) and arch 14 on are not
 served. A G620 or G625 is served when it is a G720 or G725 with fewer than
 six cores; the ones with a product ID of their own are refused, because
 Mesa's model table does not describe them. Per-part values (tile buffer sizes, anisotropic filtering, the
@@ -55,12 +119,13 @@ v7 and v9 have neither stage.
 ## Building
 
 The driver builds against Mesa sources checked out at `mesa/`: branch
-`malisx2` of [bmdhacks/armsx2-turnip](https://github.com/bmdhacks/armsx2-turnip)
-at the commit `meson.build` pins (`mesa_commit`). Only the sources are used;
+`malisx2-midgard-0.8.0` of
+[Knifethrower/armsx2-turnip](https://github.com/Knifethrower/armsx2-turnip)
+(the commit upstream pins plus five for Midgard) at the commit `meson.build` pins (`mesa_commit`). Only the sources are used;
 this repository's `mesa-glue/` builds the parts the driver needs.
 
     git init mesa
-    git -C mesa fetch --depth 1 https://github.com/bmdhacks/armsx2-turnip.git <mesa_commit>
+    git -C mesa fetch --depth 1 https://github.com/Knifethrower/armsx2-turnip.git <mesa_commit>
     git -C mesa checkout FETCH_HEAD
 
 Host (Linux):

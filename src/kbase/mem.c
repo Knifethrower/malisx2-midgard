@@ -376,6 +376,8 @@ mali_kbase_alloc(struct mali_kbase *kb, const struct mali_kbase_alloc_info *info
          flags |= KB_MEM_GROUP_ID(mali_kbase_mem_class_group(info->mem_class));
    }
 
+   if (kb->pf)
+      return kb_pf_alloc(kb, info, va_pages, flags, bo);
    if (kb->frontend == MALI_KBASE_FRONTEND_JM)
       return jm_alloc(kb, info, va_pages, commit_pages, flags, bo);
 
@@ -438,6 +440,8 @@ mali_kbase_alloc_program(struct mali_kbase *kb, uint64_t size, struct mali_kbase
 enum mali_kbase_result
 mali_kbase_map(struct mali_kbase *kb, struct mali_kbase_bo *bo)
 {
+   if (kb && bo && kb->pf)
+      return kb_pf_map(kb, bo);
    if (!kb || !bo || (bo->attrs & MALI_KBASE_BO_SAME_VA))
       return MALI_KBASE_ERROR_INVALID_ARGUMENT;
    if (bo->attrs & MALI_KBASE_BO_CPU_MAPPED)
@@ -459,6 +463,10 @@ mali_kbase_map(struct mali_kbase *kb, struct mali_kbase_bo *bo)
 void
 mali_kbase_unmap(struct mali_kbase *kb, struct mali_kbase_bo *bo)
 {
+   if (kb && bo && kb->pf) {
+      kb_pf_unmap(kb, bo);
+      return;
+   }
    /* Unmapping a SAME_VA region would free it. */
    if (!kb || !bo || (bo->attrs & MALI_KBASE_BO_SAME_VA) ||
        !(bo->attrs & MALI_KBASE_BO_CPU_MAPPED))
@@ -486,6 +494,11 @@ mali_kbase_free(struct mali_kbase *kb, struct mali_kbase_bo *bo)
       return;
    if (kb->abandoned) {
       /* mali_kbase_abandon: the GPU may still use it. */
+      memset(bo, 0, sizeof(*bo));
+      return;
+   }
+   if (kb->pf) {
+      kb_pf_free(kb, bo);
       memset(bo, 0, sizeof(*bo));
       return;
    }
@@ -559,6 +572,8 @@ mali_kbase_import_dmabuf(struct mali_kbase *kb, int fd, uint64_t flags,
    flags &= ~KB_MEM_NEED_MMAP;
    if (flags & ~KB_MEM_FLAGS_INPUT_MASK)
       return MALI_KBASE_ERROR_INVALID_ARGUMENT;
+   if (kb->pf)
+      return kb_pf_import_dmabuf(kb, fd, flags, bo);
 
    /* phandle is a pointer to the fd, not the fd. */
    int handle = fd;

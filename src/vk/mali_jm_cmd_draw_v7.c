@@ -1767,6 +1767,12 @@ draw(struct mali_cmd_buffer *cmd, const struct mali_draw_info *di)
    /* Heap use: polygon-list entries only, the varyings being in command
     * memory; a guess, as on v9. */
    mali_jm_cmd_heap_use(cmd, (uint64_t)di->count * di->instance_count * 32);
+   if (tiling) {
+      int bx0, by0, bx1, by1;
+      mali_gfx_scissor_rect(cmd, &bx0, &by0, &bx1, &by1);
+      if (bx1 >= bx0 && by1 >= by0)
+         r->frag_px += (uint64_t)(bx1 - bx0 + 1) * (uint64_t)(by1 - by0 + 1);
+   }
    cmd->jm.cur.draws++;
    r->draws++;
    cmd->draws++;

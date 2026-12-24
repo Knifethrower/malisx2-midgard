@@ -43,6 +43,9 @@ static const struct vk_instance_extension_table mali_instance_extensions = {
     * with it. Android's loader owns surfaces there. */
    .KHR_surface = true,
    .KHR_display = true,
+#ifdef VK_USE_PLATFORM_WAYLAND_KHR
+   .KHR_wayland_surface = true,
+#endif
    .KHR_get_display_properties2 = true,
    .EXT_headless_surface = true,
    /* Vulkan 1.1 core, listed for Arm's WSI layer: for an application that

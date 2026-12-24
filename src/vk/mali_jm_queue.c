@@ -111,6 +111,7 @@
 #include <unistd.h>
 
 #include "util/log.h"
+#include "util/u_debug.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
 #include "vk_alloc.h"
@@ -1449,6 +1450,8 @@ MALI_PER_ARCH(device_init)(struct mali_device *dev)
    jd->stream_fd = -1;
    /* JS_FEATURE_CACHE_FLUSH_JOB of the fragment slot. */
    jd->frag_cache_flush = (dev->kbase->props.js_features[0] >> 3) & 1;
+   jd->job_time_limit = dev->kbase->pf != NULL;
+   jd->frag_bands_force = debug_get_num_option("MALISX2_FRAG_BANDS", -1);
    mali_kbase_jm_atom_ids_init(&jd->ids);
    jd->free_ids = mali_kbase_jm_atom_ids_free_count(&jd->ids);
    mali_jm_heap_init(jd);

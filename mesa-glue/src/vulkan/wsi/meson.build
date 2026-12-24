@@ -20,6 +20,32 @@ if dep_libdrm.found()
   _vk_wsi_files += files(_vvw / 'wsi_common_drm.c', _vvw / 'wsi_common_display.c')
 endif
 
+if get_option('wayland')
+  _wp = get_option('wayland_protocols')
+  _wl_scanner = find_program('wayland-scanner', native : true)
+  _wl_src = meson.project_source_root() / 'src' / 'wl'
+  _vk_wsi_files += files(_vvw / 'wsi_common_wayland.c',
+                         mesa_src / 'loader' / 'loader_wayland_helper.c',
+                         _wl_src / 'wl_dyn.c')
+  _vk_wsi_files += custom_target('wayland_core_c', input : files(_wl_src / 'wayland.xml'),
+                                 output : 'wayland-protocol.c',
+                                 command : [_wl_scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+  foreach p : [['fifo-v1', 'staging/fifo'], ['commit-timing-v1', 'staging/commit-timing'],
+               ['linux-dmabuf-v1', 'stable/linux-dmabuf'],
+               ['presentation-time', 'stable/presentation-time'],
+               ['tearing-control-v1', 'staging/tearing-control'],
+               ['linux-drm-syncobj-v1', 'staging/linux-drm-syncobj'],
+               ['color-management-v1', 'staging/color-management']]
+    _xml = files(_wp / p[1] / (p[0] + '.xml'))
+    _vk_wsi_files += custom_target(p[0] + '_h', input : _xml,
+                                   output : p[0] + '-client-protocol.h',
+                                   command : [_wl_scanner, 'client-header', '@INPUT@', '@OUTPUT@'])
+    _vk_wsi_files += custom_target(p[0] + '_c', input : _xml,
+                                   output : p[0] + '-protocol.c',
+                                   command : [_wl_scanner, 'private-code', '@INPUT@', '@OUTPUT@'])
+  endforeach
+endif
+
 wsi_entrypoints = custom_target(
   'wsi_entrypoints',
   input : [vk_entrypoints_gen, vk_api_xml],

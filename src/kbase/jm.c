@@ -155,6 +155,8 @@ mali_kbase_jm_submit(struct mali_kbase *kb, const struct kb_jm_atom *atoms, unsi
 {
    if (!kb || (n && !atoms))
       return MALI_KBASE_ERROR_INVALID_ARGUMENT;
+   if (kb->pf)
+      return kb_pf_jm_submit(kb, atoms, n);
 
    for (unsigned off = 0; off < n; off += MALI_KBASE_JM_MAX_ATOMS_PER_SUBMIT) {
       unsigned batch = n - off;
@@ -301,6 +303,10 @@ kb_jm_probe_atom_layout(struct mali_kbase *kb)
 const char *
 mali_kbase_jm_atom_layout_str(const struct mali_kbase *kb, char *buf, size_t size)
 {
+   if (kb->pf) {
+      snprintf(buf, size, "none: the Panfrost kernel driver (%u.%u)", kb->uk_major, kb->uk_minor);
+      return buf;
+   }
    const char *code = kb->jm_probe_event == KB_JM_EVENT_DONE         ? " (done)"
                       : kb->jm_probe_event == KB_JM_EVENT_TERMINATED ? " (terminated)"
                                                                      : "";
@@ -338,6 +344,8 @@ mali_kbase_jm_read_events(struct mali_kbase *kb, struct kb_jm_event *ev, unsigne
    *n = 0;
    if (terminated)
       *terminated = false;
+   if (kb->pf)
+      return kb_pf_jm_read_events(kb, ev, max, n);
 
    long r = kb->backend->read(kb->backend->priv, kb->fd, ev,
                               (size_t)max * sizeof(*ev));
@@ -364,6 +372,8 @@ mali_kbase_jm_read_events(struct mali_kbase *kb, struct kb_jm_event *ev, unsigne
 int
 mali_kbase_jm_poll(struct mali_kbase *kb, int timeout_ms)
 {
+   if (kb->pf)
+      return kb_pf_jm_poll(kb, timeout_ms);
    if (!kb->backend->poll) {
       errno = ENOSYS;
       return -1;
@@ -375,6 +385,8 @@ mali_kbase_jm_poll(struct mali_kbase *kb, int timeout_ms)
 enum mali_kbase_result
 mali_kbase_jm_post_term(struct mali_kbase *kb)
 {
+   if (kb->pf)
+      return MALI_KBASE_SUCCESS;
    long ret = kb_ioctl(kb, KB_JM_IOCTL_POST_TERM, NULL);
    if (ret < 0) {
       KB_LOG(kb, "POST_TERM failed: %s", strerror((int)-ret));
@@ -386,6 +398,9 @@ mali_kbase_jm_post_term(struct mali_kbase *kb)
 enum mali_kbase_result
 mali_kbase_jm_soft_event_update(struct mali_kbase *kb, uint64_t gpu_va, bool set)
 {
+   /* No kernel waits there: the caller's own store is all of it. */
+   if (kb->pf)
+      return MALI_KBASE_SUCCESS;
    struct kb_jm_soft_event_update u = {
       .event = gpu_va,
       .new_status = set ? 1 : 0,
@@ -406,6 +421,8 @@ mali_kbase_stream_create(struct mali_kbase *kb, const char *name, int *out_fd)
 {
    if (!kb || !out_fd)
       return MALI_KBASE_ERROR_INVALID_ARGUMENT;
+   if (kb->pf)
+      return kb_pf_stream_create(kb, out_fd);
 
    struct kb_jm_stream_create sc;
    memset(&sc, 0, sizeof(sc));

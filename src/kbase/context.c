@@ -374,7 +374,7 @@ jit_init(struct mali_kbase *kb)
 static void
 release(struct mali_kbase *kb)
 {
-   if (kb->frontend == MALI_KBASE_FRONTEND_JM && kb->context_created) {
+   if (kb->frontend == MALI_KBASE_FRONTEND_JM && kb->context_created && !kb->pf) {
       /* Best effort: a failure here does not change that we are about to
        * close the fd anyway. Without SET_FLAGS there is no context to
        * terminate (the kernel would answer EPERM). */
@@ -383,6 +383,7 @@ release(struct mali_kbase *kb)
          KB_LOG(kb, "POST_TERM during teardown failed (ignored): %s",
                 mali_kbase_result_str(r));
    }
+   kb_pf_finish(kb);
    /* An abandoned context keeps every mapping (mali_kbase_abandon). */
    if (kb->jm_tracking_page && !kb->abandoned)
       kb->backend->munmap(kb->backend->priv, kb->jm_tracking_page, KB_PAGE_SIZE);
@@ -424,6 +425,16 @@ mali_kbase_create(const struct mali_kbase_create_info *info, struct mali_kbase *
 
    const char *path = info->device_path ? info->device_path : DEFAULT_DEVICE_PATH;
    enum mali_kbase_result r = open_device(kb, path);
+   if (kb_pf_is_path(path)) {
+      if (r == MALI_KBASE_SUCCESS)
+         r = kb_pf_init(kb);
+      if (r != MALI_KBASE_SUCCESS) {
+         release(kb);
+         return r;
+      }
+      *out = kb;
+      return MALI_KBASE_SUCCESS;
+   }
    if (r == MALI_KBASE_SUCCESS)
       r = version_handshake(kb);
    if (r == MALI_KBASE_SUCCESS)
@@ -474,6 +485,8 @@ mali_kbase_latest_flush_id(const struct mali_kbase *kb)
 enum mali_kbase_result
 mali_kbase_timeinfo(struct mali_kbase *kb, uint64_t *mono_ns, uint64_t *gpu_ts)
 {
+   if (kb->pf)
+      return kb_pf_timeinfo(kb, mono_ns, gpu_ts);
    if (kb->frontend == MALI_KBASE_FRONTEND_JM && kb->uk_minor < KB_JM_UK_TIMEINFO_MINOR) {
       /* No GET_CPU_GPU_TIMEINFO before 11.17. The GPU's system timestamp
        * counts the Arm generic timer on the SoCs we run on (the driver's

@@ -2951,6 +2951,25 @@ mali_physical_devices_enumerate(struct vk_instance *vk_instance)
          return result;
       list_addtail(&pdev->link, &vk_instance->physical_devices.list);
    }
+
+   /* No kbase: the Panfrost kernel driver's render node (mali_kbase_create
+    * answers DEVICE_NOT_FOUND for another driver's). */
+   if (!os_backend || !list_is_empty(&vk_instance->physical_devices.list))
+      return VK_SUCCESS;
+   for (unsigned i = 128; i < 136; i++) {
+      char path[32];
+      snprintf(path, sizeof(path), "/dev/dri/renderD%u", i);
+      if (access(path, F_OK) != 0)
+         continue;
+      struct vk_physical_device *pdev;
+      VkResult result = physical_device_create(instance, path, &pdev);
+      if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
+         continue;
+      if (result != VK_SUCCESS)
+         return result;
+      list_addtail(&pdev->link, &vk_instance->physical_devices.list);
+      break;
+   }
    return VK_SUCCESS;
 }
 

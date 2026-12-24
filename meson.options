@@ -1,6 +1,21 @@
 # SPDX-License-Identifier: MIT
 
 option(
+  'wayland',
+  type : 'boolean',
+  value : false,
+  description : 'VK_KHR_wayland_surface, for systems that run a compositor ' +
+                '(ROCKNIX). The driver then needs libwayland-client.',
+)
+
+option(
+  'wayland_protocols',
+  type : 'string',
+  value : '',
+  description : 'A wayland-protocols source tree, 1.49 or newer (Mesa: >= 1.49).',
+)
+
+option(
   'measurement',
   type : 'boolean',
   value : false,

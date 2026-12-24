@@ -52,4 +52,25 @@ mali_kbase_has_exec_zone(const struct mali_kbase *kb)
  * (mali_kbase_create, job manager only, last step). */
 enum mali_kbase_result kb_jm_probe_atom_layout(struct mali_kbase *kb);
 
+/* panfrost.c: this layer on the Panfrost kernel driver (kb->pf set). */
+bool kb_pf_is_path(const char *path);
+enum mali_kbase_result kb_pf_init(struct mali_kbase *kb);
+void kb_pf_finish(struct mali_kbase *kb);
+enum mali_kbase_result kb_pf_alloc(struct mali_kbase *kb,
+                                   const struct mali_kbase_alloc_info *info, uint64_t va_pages,
+                                   uint64_t flags, struct mali_kbase_bo *bo);
+enum mali_kbase_result kb_pf_map(struct mali_kbase *kb, struct mali_kbase_bo *bo);
+void kb_pf_unmap(struct mali_kbase *kb, struct mali_kbase_bo *bo);
+void kb_pf_free(struct mali_kbase *kb, struct mali_kbase_bo *bo);
+enum mali_kbase_result kb_pf_import_dmabuf(struct mali_kbase *kb, int fd, uint64_t flags,
+                                           struct mali_kbase_bo *bo);
+enum mali_kbase_result kb_pf_jm_submit(struct mali_kbase *kb, const struct kb_jm_atom *atoms,
+                                       unsigned n);
+enum mali_kbase_result kb_pf_jm_read_events(struct mali_kbase *kb, struct kb_jm_event *ev,
+                                            unsigned max, unsigned *n);
+int kb_pf_jm_poll(struct mali_kbase *kb, int timeout_ms);
+enum mali_kbase_result kb_pf_stream_create(struct mali_kbase *kb, int *out_fd);
+enum mali_kbase_result kb_pf_fence_validate(struct mali_kbase *kb, int fd);
+enum mali_kbase_result kb_pf_timeinfo(struct mali_kbase *kb, uint64_t *mono_ns, uint64_t *gpu_ts);
+
 #endif /* MALI_KBASE_PRIV_H */

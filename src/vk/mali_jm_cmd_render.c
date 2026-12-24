@@ -577,9 +577,32 @@ MALI_PER_ARCH(cmd_fb_barrier)(struct mali_cmd_buffer *cmd)
 /* ---------------------------------------------------------------------- */
 /* End                                                                     */
 
+/* Fragment bands (where the kernel has a job time limit): a pass's
+ * fragment cost guess, its pixels-reached sum times MALI_JM_FRAG_PS_PER_PX,
+ * is cut into bands of at most MALI_JM_FRAG_BAND_NS, a quarter of
+ * Panfrost's 500 ms timeout. The rate is the worst the CTS showed on the
+ * H700 (8.3 ns per pixel per draw) rounded up. */
+#define MALI_JM_FRAG_PS_PER_PX 10000ull
+#define MALI_JM_FRAG_BAND_NS   (125ull * 1000 * 1000)
+#define MALI_JM_FRAG_BANDS_MAX 16
+
+static uint32_t
+fragment_bands(const struct mali_cmd_buffer *cmd, const struct mali_render_state *r)
+{
+   const struct mali_jm_device *jd = cmd->dev->jm;
+   const uint32_t rows = (r->maxy >> MALI_TILE_SHIFT) - (r->miny >> MALI_TILE_SHIFT) + 1;
+   uint64_t n = 1;
+   if (jd->frag_bands_force >= 0)
+      n = MAX2(jd->frag_bands_force, 1);
+   else if (jd->job_time_limit)
+      n = DIV_ROUND_UP(r->frag_px * MALI_JM_FRAG_PS_PER_PX / 1000, MALI_JM_FRAG_BAND_NS);
+   return (uint32_t)CLAMP(n, 1, MIN2(rows, MALI_JM_FRAG_BANDS_MAX));
+}
+
 /* One Fragment job per layer (with multiview, per view): bounding box in
  * 16-pixel tiles (Mesa pan_emit_fragment_job_payload), the layer's FBD
- * pointer, tagged. */
+ * pointer, tagged. With fragment bands, one job per layer and band, each
+ * band in a fragment segment (atom) of its own, in band order. */
 static void
 fragment_jobs(struct mali_cmd_buffer *cmd, struct mali_render_state *r, uint64_t fbds,
               uint32_t fbd_size)
@@ -601,15 +624,24 @@ fragment_jobs(struct mali_cmd_buffer *cmd, struct mali_render_state *r, uint64_t
    memset(tmpl, 0, sizeof(tmpl));
    const uint32_t layers = MAX2(r->desc.layer_count, 1);
    const uint32_t views = r->desc.view_mask;
-   for (uint32_t l = 0; l < layers; l++) {
+   const uint32_t bands = fragment_bands(cmd, r);
+   const uint32_t row0 = r->miny >> MALI_TILE_SHIFT;
+   const uint32_t rows = (r->maxy >> MALI_TILE_SHIFT) - row0 + 1;
+   for (uint32_t n = 0; n < bands * layers; n++) {
+      const uint32_t l = n % layers, band = n / layers;
+      if (band && l == 0) {
+         c = mali_jm_cmd_frag(cmd, true);
+         if (!c)
+            return;
+      }
       /* Multiview: only the views' layers (mali_fb.c). */
       if (unlikely(views) && !(views & BITFIELD_BIT(l)))
          continue;
       pan_section_pack(tmpl, FRAGMENT_JOB, PAYLOAD, cfg) {
          cfg.bound_min_x = r->minx >> MALI_TILE_SHIFT;
-         cfg.bound_min_y = r->miny >> MALI_TILE_SHIFT;
+         cfg.bound_min_y = row0 + rows * band / bands;
          cfg.bound_max_x = r->maxx >> MALI_TILE_SHIFT;
-         cfg.bound_max_y = r->maxy >> MALI_TILE_SHIFT;
+         cfg.bound_max_y = row0 + rows * (band + 1) / bands - 1;
          cfg.framebuffer = fbds + (uint64_t)l * fbd_size;
       }
       struct mali_ptr job =

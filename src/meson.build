@@ -57,7 +57,8 @@ idep_mali_compiler = declare_dependency(
 malisx2_kbase = static_library(
   'mali_kbase',
   files('kbase/cache.c', 'kbase/context.c', 'kbase/csf.c', 'kbase/device.c',
-        'kbase/jm.c', 'kbase/kcpu.c', 'kbase/mem.c', 'kbase/props.c'),
+        'kbase/jm.c', 'kbase/kcpu.c', 'kbase/mem.c', 'kbase/panfrost.c', 'kbase/props.c'),
+  include_directories : inc_include,
   c_args : [pre_args, malisx2_c_args],
   gnu_symbol_visibility : 'hidden',
 )

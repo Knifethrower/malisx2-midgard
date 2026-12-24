@@ -335,6 +335,9 @@ struct mali_render_state {
    void *tsd_cpu;
    uint32_t tls_size;               /* largest per-thread TLS of the pass */
    uint32_t draws;                  /* RUN_IDVS + RUN_FULLSCREEN in the pass */
+   /* Pixels the pass's tiled draws can reach, summed over draws (their
+    * scissor boxes): the fragment cost guess for fragment bands. */
+   uint64_t frag_px;
    /* Vertices (index counts) of the pass's draws, where MALI_PRELOAD_ZS_EARLY. */
    uint64_t verts;
    /* Timing regions of the pass, 0 when not timed. */

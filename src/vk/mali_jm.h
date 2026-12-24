@@ -1268,6 +1268,12 @@ struct mali_jm_device {
     * new fragment atom instead (mali_jm_cmd_frag). */
    bool frag_cache_flush;
 
+   /* The kernel loses a job that runs too long (Panfrost's scheduler
+    * timeout): long passes get fragment bands (mali_jm_cmd_render.c).
+    * frag_bands_force: MALISX2_FRAG_BANDS, -1 when unset. */
+   bool job_time_limit;
+   int frag_bands_force;
+
    /* STREAM_CREATE's timeline fd for FENCE_TRIGGER (first use), or -1. */
    int stream_fd;
 

@@ -303,6 +303,9 @@ struct mali_kbase {
    bool context_created;
    /* mali_kbase_abandon was called. */
    bool abandoned;
+   /* The context is on the Panfrost kernel driver (panfrost.c), which then
+    * answers for the job-manager frontend and memory; NULL on kbase. */
+   struct mali_kbase_pf *pf;
    mali_kbase_log_fn log;
    void *log_user;
    struct mali_kbase_stats stats;
@@ -463,6 +466,7 @@ struct mali_kbase_bo {
    uint64_t size;        /* va_pages * KB_PAGE_SIZE */
    uint64_t flags;       /* flags as the kernel returned them */
    uint32_t attrs;       /* MALI_KBASE_BO_* */
+   uint32_t handle;      /* GEM handle, on Panfrost only */
 };
 
 struct mali_kbase_alloc_info {

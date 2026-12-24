@@ -89,8 +89,8 @@ mali_wsi_init(struct mali_physical_device *pdev)
    pdev->drm_fd = -1;
    /* The display's DRM node: wsi_common_display enumerates its connectors
     * and planes on this fd and takes DRM master on it while a swapchain is
-    * bound to the display. The first card node that opens is the one; a
-    * handheld has exactly one. */
+    * bound to the display. The first card node with connectors is the one; a
+    * handheld has exactly one (the GPU has a card node of its own on Panfrost). */
    char path[32];
    /* Midgard's kernel interface (10.x) can't keep an imported scanout buffer
     * mapped: the display goes through the framebuffer device instead. */
@@ -99,6 +99,14 @@ mali_wsi_init(struct mali_physical_device *pdev)
       const int fd = open(path, O_RDWR | O_CLOEXEC);
       if (fd < 0)
          continue;
+      drmModeResPtr res = drmModeGetResources(fd);
+      const bool display = res && res->count_connectors > 0;
+      if (res)
+         drmModeFreeResources(res);
+      if (!display) {
+         close(fd);
+         continue;
+      }
       /* wsi_common_display only keeps an fd that is already DRM master,
        * and drops master again straight away so another client (a
        * compositor, a VT switch) can take it; it re-takes master while a
@@ -168,12 +176,68 @@ mali_wsi_finish(struct mali_physical_device *pdev)
  * with: the driver writes the image with the layout it computed when the
  * image was created.
  */
+/*
+ * The same from the display's own dumb allocator, for a system whose GBM would
+ * want a GPU driver of its own on that node: Panfrost's Mesa, which has nothing
+ * to do with this driver.
+ */
+static VkResult
+alloc_scanout_dumb(struct mali_physical_device *pdev, VkFormat format, unsigned width,
+                   unsigned height, uint32_t *stride, int *nfd)
+{
+   unsigned bpp;
+   switch (format) {
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+   case VK_FORMAT_R8G8B8A8_UNORM:
+   case VK_FORMAT_R8G8B8A8_SRGB:
+      bpp = 32;
+      break;
+   case VK_FORMAT_B5G6R5_UNORM_PACK16:
+      bpp = 16;
+      break;
+   default:
+      mesa_loge("malisx2: no scanout buffer for format %d", format);
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   }
+   struct drm_mode_create_dumb c = {.height = height, .width = width, .bpp = bpp};
+   if (drmIoctl(pdev->drm_fd, DRM_IOCTL_MODE_CREATE_DUMB, &c)) {
+      mesa_loge("malisx2: dumb buffer %ux%u failed: %s", width, height, strerror(errno));
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+   const int ret = drmPrimeHandleToFD(pdev->drm_fd, c.handle, DRM_CLOEXEC | DRM_RDWR, nfd);
+   const int err = errno;
+   struct drm_mode_destroy_dumb d = {.handle = c.handle};
+   drmIoctl(pdev->drm_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &d);
+   if (ret) {
+      mesa_loge("malisx2: dumb buffer export failed: %s", strerror(err));
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+   *stride = c.pitch;
+   return VK_SUCCESS;
+}
+
 VkResult
 mali_wsi_alloc_scanout(struct mali_physical_device *pdev, VkFormat format, unsigned width,
                        unsigned height, uint32_t *stride, uint64_t *size, int *fd)
 {
    if (pdev->drm_fd < 0)
       return VK_ERROR_INITIALIZATION_FAILED;
+   if (strncmp(pdev->path, "/dev/dri/", 9) == 0) {
+      int dfd = -1;
+      VkResult dr = alloc_scanout_dumb(pdev, format, width, height, stride, &dfd);
+      if (dr != VK_SUCCESS)
+         return dr;
+      const off_t dend = lseek(dfd, 0, SEEK_END);
+      if (dend < 0) {
+         mesa_loge("malisx2: size of the scanout dma-buf: %s", strerror(errno));
+         close(dfd);
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      }
+      *size = dend;
+      *fd = dfd;
+      return VK_SUCCESS;
+   }
    if (!pdev->gbm) {
       pdev->gbm = gbm_create_device(pdev->drm_fd);
       if (!pdev->gbm) {

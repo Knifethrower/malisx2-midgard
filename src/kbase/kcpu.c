@@ -67,6 +67,8 @@ mali_kbase_kcpu_enqueue(struct mali_kbase *kb, uint8_t id, const struct kb_kcpu_
 enum mali_kbase_result
 mali_kbase_fence_validate(struct mali_kbase *kb, int fd)
 {
+   if (kb->pf)
+      return kb_pf_fence_validate(kb, fd);
    struct kb_ioctl_fence_validate v = {.fd = fd};
    long ret = kb_ioctl(kb, KB_IOCTL_FENCE_VALIDATE, &v);
    if (ret < 0)

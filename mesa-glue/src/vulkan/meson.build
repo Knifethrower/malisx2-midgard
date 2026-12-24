@@ -18,8 +18,13 @@ if not with_platform_android
   # VK_KHR_display is built for Linux (see wsi/meson.build).
   _wsi_defines += '-DVK_USE_PLATFORM_DISPLAY_KHR'
 endif
+vulkan_wsi_deps = []
+if get_option('wayland')
+  _wsi_defines += ['-DVK_USE_PLATFORM_WAYLAND_KHR', '-DWL_HIDE_DEPRECATED',
+                   '-I' + (meson.project_source_root() / 'src' / 'wl')]
+endif
 idep_vulkan_wsi_defines = declare_dependency(compile_args : _wsi_defines)
-vulkan_wsi_deps = [idep_vulkan_wsi_defines]
+vulkan_wsi_deps += idep_vulkan_wsi_defines
 
 subdir('util')
 subdir('runtime')

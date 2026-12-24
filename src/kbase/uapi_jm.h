@@ -85,6 +85,11 @@
 #define KB_JM_UK_TIMEINFO_MINOR 17 /* GET_CPU_GPU_TIMEINFO */
 #define KB_JM_UK_EXEC_INIT_MINOR 13 /* MEM_EXEC_INIT, the 64-bit executable zone */
 #define KB_JM_UK_SAME_4GB_MINOR 11 /* BASE_MEM_GPU_VA_SAME_4GB_PAGE */
+/* Midgard kernels stop at major 10: 10.6 is DDK r18p0 (Rockchip's RK3399 4.4 kernel). The
+ * ioctls we use are 11.7's, minus sticky resources, so uk_minor is kept as 6: below every
+ * KB_JM_UK_*_MINOR, it picks the oldest behavior each of them has. */
+#define KB_JM_UK_MIDGARD_MAJOR 10
+#define KB_JM_UK_MIDGARD_MINOR 6
 
 /* MEM_JIT_INIT's trim level for a job-manager context; the CSF side's
  * KB_JIT_TRIM_LEVEL (5) is unrelated. */
@@ -141,6 +146,34 @@ struct kb_ioctl_mem_jit_init_11_5 {
 
 #define KB_JM_IOCTL_MEM_JIT_INIT_11_5 \
    _IOW(KB_IOCTL_TYPE, 14, struct kb_ioctl_mem_jit_init_11_5)
+
+/* base_jd_atom_v2 at 10.x (r18p0): atom numbers are 16 bits, so a
+ * dependency is 4 bytes and no size of struct kb_jm_atom fits it;
+ * jm_job_submit builds it field by field. */
+struct kb_jm_atom_uk10 {
+   uint64_t jc;
+   uint64_t udata[2];
+   uint64_t extres_list;
+   uint16_t nr_extres;
+   uint16_t compat_core_req;
+   struct {
+      uint16_t atom_id;
+      uint8_t dependency_type;
+      uint8_t pad;
+   } pre_dep[2];
+   uint16_t atom_number;
+   uint8_t prio;
+   uint8_t device_nr;
+   uint8_t padding[4];
+   uint32_t core_req;
+};
+_Static_assert(sizeof(struct kb_jm_atom_uk10) == 56, "10.x atom size");
+
+/* MEM_JIT_INIT at 10.x: only va_pages. */
+struct kb_ioctl_mem_jit_init_10 {
+   uint64_t va_pages;
+};
+#define KB_JM_IOCTL_MEM_JIT_INIT_10 _IOW(KB_IOCTL_TYPE, 14, struct kb_ioctl_mem_jit_init_10)
 
 struct kb_jm_soft_event_update {
    uint64_t event;      /* GPU address of the event byte */

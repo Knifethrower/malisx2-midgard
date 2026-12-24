@@ -112,6 +112,30 @@ jm_job_submit(struct mali_kbase *kb, const struct kb_jm_atom *atoms, unsigned n,
       .nr_atoms = n,
       .stride = stride,
    };
+   /* 10.x (Midgard): 16-bit atom numbers, built field by field. */
+   struct kb_jm_atom_uk10 uk10[kb->uk_major == KB_JM_UK_MIDGARD_MAJOR ? n : 1];
+   if (kb->uk_major == KB_JM_UK_MIDGARD_MAJOR) {
+      memset(uk10, 0, sizeof(uk10));
+      for (unsigned i = 0; i < n; i++) {
+         const struct kb_jm_atom *a = &atoms[i];
+         uk10[i].jc = a->jc;
+         uk10[i].udata[0] = a->udata[0];
+         uk10[i].udata[1] = a->udata[1];
+         uk10[i].extres_list = a->extres_list;
+         uk10[i].nr_extres = a->nr_extres;
+         for (unsigned d = 0; d < 2; d++) {
+            uk10[i].pre_dep[d].atom_id = a->pre_dep[d].atom_id;
+            uk10[i].pre_dep[d].dependency_type = a->pre_dep[d].dependency_type;
+         }
+         uk10[i].atom_number = a->atom_number;
+         uk10[i].prio = a->prio;
+         uk10[i].device_nr = a->device_nr;
+         uk10[i].core_req = a->core_req;
+      }
+      s.addr = (uint64_t)(uintptr_t)uk10;
+      s.stride = sizeof(struct kb_jm_atom_uk10);
+      return kb_ioctl(kb, KB_JM_IOCTL_JOB_SUBMIT, &s);
+   }
    const bool as_is = size == sizeof(struct kb_jm_atom) && stride == size;
    const unsigned from = size == sizeof(struct kb_jm_atom) ? 0 : offsetof(struct kb_jm_atom, jc);
    /* At most 18 KiB (256 atoms of 72 bytes), only when the kernel's atom
@@ -224,6 +248,12 @@ kb_jm_probe_atom_layout(struct mali_kbase *kb)
     * kernels also accept 64 but read it as base_jd_atom_v2 + frame_nr, a
     * stock atom 8 bytes off. A stock kernel refuses 72, which settles it
     * at 64 without submitting anything. */
+   if (kb->uk_major == KB_JM_UK_MIDGARD_MAJOR) {
+      /* 10.x has one layout (struct kb_jm_atom_uk10): nothing to probe. */
+      kb->jm_atom_size = kb->jm_atom_stride = sizeof(struct kb_jm_atom_uk10);
+      kb->jm_probe_errno = 0;
+      return MALI_KBASE_SUCCESS;
+   }
    const unsigned v2_from = offsetof(struct kb_jm_atom, jc);
    const unsigned size = kb->uk_minor >= KB_JM_UK_ATOM_V3_MINOR ? sizeof(struct kb_jm_atom)
                          : kb->uk_minor >= KB_JM_UK_ATOM_RP_MINOR
@@ -274,7 +304,9 @@ mali_kbase_jm_atom_layout_str(const struct mali_kbase *kb, char *buf, size_t siz
    const char *code = kb->jm_probe_event == KB_JM_EVENT_DONE         ? " (done)"
                       : kb->jm_probe_event == KB_JM_EVENT_TERMINATED ? " (terminated)"
                                                                      : "";
-   if (kb->jm_atom_size == sizeof(struct kb_jm_atom) && kb->jm_atom_stride == kb->jm_atom_size) {
+   if (kb->uk_major == KB_JM_UK_MIDGARD_MAJOR) {
+      snprintf(buf, size, "56-byte atoms (kernel interface 10.x)");
+   } else if (kb->jm_atom_size == sizeof(struct kb_jm_atom) && kb->jm_atom_stride == kb->jm_atom_size) {
       /* The one layout taken without a probe atom. */
       snprintf(buf, size, "64-byte atoms (stock kbase): the kernel refused stride 72 (%s)",
                strerror(kb->jm_probe_errno));

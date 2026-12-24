@@ -132,6 +132,13 @@ version_handshake(struct mali_kbase *kb)
       kb->uk_minor = jvc.minor;
       return MALI_KBASE_SUCCESS;
    }
+   /* Midgard (10.x): see KB_JM_UK_MIDGARD_MINOR. */
+   if (jret >= 0 && jvc.major == KB_JM_UK_MIDGARD_MAJOR && jvc.minor >= KB_JM_UK_MIDGARD_MINOR) {
+      kb->frontend = MALI_KBASE_FRONTEND_JM;
+      kb->uk_major = jvc.major;
+      kb->uk_minor = KB_JM_UK_MIDGARD_MINOR;
+      return MALI_KBASE_SUCCESS;
+   }
 
    if (jret < 0)
       KB_LOG(kb, "refusing device: %s (this driver speaks CSF UK %u.%u); "
@@ -329,7 +336,10 @@ jit_init(struct mali_kbase *kb)
       .phys_pages = KB_JIT_VA_PAGES,
    };
    long ret;
-   if (kb->frontend == MALI_KBASE_FRONTEND_JM && kb->uk_minor < KB_JM_UK_JIT_PHYS_MINOR) {
+   if (kb->frontend == MALI_KBASE_FRONTEND_JM && kb->uk_major == KB_JM_UK_MIDGARD_MAJOR) {
+      struct kb_ioctl_mem_jit_init_10 v10 = {.va_pages = ji.va_pages};
+      ret = kb_ioctl(kb, KB_JM_IOCTL_MEM_JIT_INIT_10, &v10);
+   } else if (kb->frontend == MALI_KBASE_FRONTEND_JM && kb->uk_minor < KB_JM_UK_JIT_PHYS_MINOR) {
       /* Before 11.20 the struct ends before phys_pages: a different size,
        * so a different ioctl number. */
       struct kb_ioctl_mem_jit_init_11_5 old = {
